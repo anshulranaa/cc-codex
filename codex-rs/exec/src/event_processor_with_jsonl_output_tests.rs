@@ -55,3 +55,30 @@ fn failed_turn_does_not_overwrite_output_last_message_file() {
         "keep existing contents"
     );
 }
+
+#[test]
+fn context_compaction_is_serialized_as_item_completed() {
+    let mut processor = EventProcessorWithJsonOutput::new(None);
+
+    let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
+        codex_app_server_protocol::ItemCompletedNotification {
+            item: ThreadItem::ContextCompaction {
+                id: "compact-1".to_string(),
+            },
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+        },
+    ));
+
+    assert_eq!(collected.status, CodexStatus::Running);
+    assert_eq!(collected.events.len(), 1);
+
+    let ThreadEvent::ItemCompleted(event) = &collected.events[0] else {
+        panic!("expected item completed event");
+    };
+
+    assert!(matches!(
+        event.item.details,
+        ThreadItemDetails::ContextCompaction(_)
+    ));
+}
