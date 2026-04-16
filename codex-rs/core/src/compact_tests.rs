@@ -124,6 +124,78 @@ do things
 }
 
 #[test]
+fn experimental_mid_turn_trigger_user_message_selects_latest_before_first_compaction() {
+    let items = vec![
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "previous turn request".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        },
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "current long-running task".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        },
+    ];
+
+    let selected = super::select_intra_turn_trigger_user_message(&items);
+
+    assert_eq!(selected, Some("current long-running task".to_string()));
+}
+
+#[test]
+fn experimental_mid_turn_trigger_user_message_preserves_original_after_compaction() {
+    let items = vec![
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "original long-running task".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        },
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: format!("{SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION}\nfirst handoff"),
+            }],
+            end_turn: None,
+            phase: None,
+        },
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "later steering message".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        },
+    ];
+
+    let selected = super::select_intra_turn_trigger_user_message(&items);
+
+    assert_eq!(selected, Some("original long-running task".to_string()));
+}
+
+#[test]
+fn experimental_mid_turn_summary_prefix_is_recognized() {
+    let summary = format!("{SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION}\ncontinue from here");
+
+    assert!(super::is_summary_message(&summary));
+}
+
+#[test]
 fn build_token_limited_compacted_history_truncates_overlong_user_messages() {
     // Use a small truncation limit so the test remains fast while still validating
     // that oversized user content is truncated.
@@ -185,6 +257,57 @@ fn build_token_limited_compacted_history_appends_summary_message() {
         other => panic!("expected summary message, found {other:?}"),
     };
     assert_eq!(summary, summary_text);
+}
+
+#[test]
+fn build_zero_tail_compacted_history_omits_real_user_messages() {
+    let history = super::build_compacted_history_with_limit(
+        Vec::new(),
+        &[
+            "old user request".to_string(),
+            "latest user correction".to_string(),
+        ],
+        "event-based summary",
+        0,
+    );
+
+    assert_eq!(history.len(), 1);
+    let only_message = match &history[0] {
+        ResponseItem::Message { role, content, .. } if role == "user" => {
+            content_items_to_text(content).unwrap_or_default()
+        }
+        other => panic!("expected summary-only compacted history, found {other:?}"),
+    };
+    assert_eq!(only_message, "event-based summary");
+}
+
+#[test]
+fn build_zero_tail_compacted_history_can_preserve_intra_turn_trigger_message() {
+    let history = super::build_compacted_history_with_limit(
+        vec![super::user_message_response_item(
+            "current long-running task".to_string(),
+        )],
+        &["current long-running task".to_string()],
+        "event-based summary",
+        0,
+    );
+
+    assert_eq!(history.len(), 2);
+    let trigger_message = match &history[0] {
+        ResponseItem::Message { role, content, .. } if role == "user" => {
+            content_items_to_text(content).unwrap_or_default()
+        }
+        other => panic!("expected preserved trigger user message, found {other:?}"),
+    };
+    let summary_message = match &history[1] {
+        ResponseItem::Message { role, content, .. } if role == "user" => {
+            content_items_to_text(content).unwrap_or_default()
+        }
+        other => panic!("expected summary message, found {other:?}"),
+    };
+
+    assert_eq!(trigger_message, "current long-running task");
+    assert_eq!(summary_message, "event-based summary");
 }
 
 #[test]
@@ -596,4 +719,17 @@ fn insert_initial_context_before_last_real_user_or_summary_keeps_compaction_last
         },
     ];
     assert_eq!(refreshed, expected);
+}
+
+#[test]
+fn intra_turn_compaction_prompt_is_loaded_with_expected_sections() {
+    assert!(!INTRA_TURN_COMPACTION_PROMPT.trim().is_empty());
+    assert!(INTRA_TURN_COMPACTION_PROMPT.contains("## Goal"));
+    assert!(INTRA_TURN_COMPACTION_PROMPT.contains("## Previous Actions Taken by You"));
+    assert!(INTRA_TURN_COMPACTION_PROMPT.contains("## Next Actions"));
+    assert!(INTRA_TURN_COMPACTION_PROMPT.contains("## Pointers"));
+    assert!(INTRA_TURN_COMPACTION_PROMPT.contains("INTRA-TURN CONTEXT HANDOFF"));
+    assert!(!INTRA_TURN_COMPACTION_PROMPT.contains("Files already read"));
+    assert!(!INTRA_TURN_COMPACTION_PROMPT.contains("Files touched"));
+    assert!(!INTRA_TURN_COMPACTION_PROMPT.contains("JSON object"));
 }

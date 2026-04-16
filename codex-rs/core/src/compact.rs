@@ -40,7 +40,12 @@ use tracing::error;
 
 pub const SUMMARIZATION_PROMPT: &str = include_str!("../templates/compact/prompt.md");
 pub const SUMMARY_PREFIX: &str = include_str!("../templates/compact/summary_prefix.md");
+pub(crate) const SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION: &str =
+    include_str!("../templates/compact/summary_prefix_experimental_mid_turn_compaction.md");
+pub(crate) const INTRA_TURN_COMPACTION_PROMPT: &str =
+    include_str!("../templates/compact/intra_turn_prompt.md");
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+const EXPERIMENTAL_MID_TURN_COMPACTION_USER_MESSAGE_MAX_TOKENS: usize = 0;
 
 /// Controls whether compaction replacement history must include initial context.
 ///
@@ -112,6 +117,13 @@ pub(crate) async fn run_compact_task(
     .await
 }
 
+struct CompactionBehavior {
+    send_long_thread_warning: bool,
+    summary_prefix: &'static str,
+    user_message_max_tokens: usize,
+    preserve_intra_turn_trigger_user_message: bool,
+}
+
 async fn run_compact_task_inner(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
@@ -135,6 +147,12 @@ async fn run_compact_task_inner(
         Arc::clone(&turn_context),
         input,
         initial_context_injection,
+        CompactionBehavior {
+            send_long_thread_warning: true,
+            summary_prefix: SUMMARY_PREFIX,
+            user_message_max_tokens: COMPACT_USER_MESSAGE_MAX_TOKENS,
+            preserve_intra_turn_trigger_user_message: false,
+        },
     )
     .await;
     attempt
@@ -152,6 +170,7 @@ async fn run_compact_task_inner_impl(
     turn_context: Arc<TurnContext>,
     input: Vec<UserInput>,
     initial_context_injection: InitialContextInjection,
+    behavior: CompactionBehavior,
 ) -> CodexResult<()> {
     let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
     sess.emit_turn_item_started(&turn_context, &compaction_item)
@@ -251,10 +270,24 @@ async fn run_compact_task_inner_impl(
     let history_snapshot = sess.clone_history().await;
     let history_items = history_snapshot.raw_items();
     let summary_suffix = get_last_assistant_message_from_turn(history_items).unwrap_or_default();
-    let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
+    let summary_text = format!("{}\n{summary_suffix}", behavior.summary_prefix);
     let user_messages = collect_user_messages(history_items);
 
-    let mut new_history = build_compacted_history(Vec::new(), &user_messages, &summary_text);
+    let initial_history = if behavior.preserve_intra_turn_trigger_user_message {
+        select_intra_turn_trigger_user_message(history_items)
+            .map(user_message_response_item)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut new_history = build_compacted_history_with_limit(
+        initial_history,
+        &user_messages,
+        &summary_text,
+        behavior.user_message_max_tokens,
+    );
 
     if matches!(
         initial_context_injection,
@@ -285,11 +318,59 @@ async fn run_compact_task_inner_impl(
 
     sess.emit_turn_item_completed(&turn_context, compaction_item)
         .await;
-    let warning = EventMsg::Warning(WarningEvent {
-        message: "Heads up: Long threads and multiple compactions can cause the model to be less accurate. Start a new thread when possible to keep threads small and targeted.".to_string(),
-    });
-    sess.send_event(&turn_context, warning).await;
+    if behavior.send_long_thread_warning {
+        let warning = EventMsg::Warning(WarningEvent {
+            message: "Heads up: Long threads and multiple compactions can cause the model to be less accurate. Start a new thread when possible to keep threads small and targeted.".to_string(),
+        });
+        sess.send_event(&turn_context, warning).await;
+    }
     Ok(())
+}
+
+/// Mid-turn compaction for experimental sessions.
+///
+/// Replaces verbose history with a small plain-text handoff scoped to the
+/// active turn.
+pub(crate) async fn run_intra_turn_compact_task(
+    sess: Arc<Session>,
+    turn_context: Arc<TurnContext>,
+    reason: CompactionReason,
+    phase: CompactionPhase,
+) -> CodexResult<()> {
+    let attempt = CompactionAnalyticsAttempt::begin(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        CompactionTrigger::Auto,
+        reason,
+        CompactionImplementation::Responses,
+        phase,
+    )
+    .await;
+    let input = vec![UserInput::Text {
+        text: INTRA_TURN_COMPACTION_PROMPT.to_string(),
+        text_elements: Vec::new(),
+    }];
+    let result = run_compact_task_inner_impl(
+        Arc::clone(&sess),
+        Arc::clone(&turn_context),
+        input,
+        InitialContextInjection::BeforeLastUserMessage,
+        CompactionBehavior {
+            send_long_thread_warning: false,
+            summary_prefix: SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION,
+            user_message_max_tokens: EXPERIMENTAL_MID_TURN_COMPACTION_USER_MESSAGE_MAX_TOKENS,
+            preserve_intra_turn_trigger_user_message: true,
+        },
+    )
+    .await;
+    attempt
+        .track(
+            sess.as_ref(),
+            compaction_status_from_result(&result),
+            result.as_ref().err().map(ToString::to_string),
+        )
+        .await;
+    result
 }
 
 pub(crate) struct CompactionAnalyticsAttempt {
@@ -406,8 +487,52 @@ pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<String> {
         .collect()
 }
 
+fn user_message_response_item(message: String) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText { text: message }],
+        end_turn: None,
+        phase: None,
+    }
+}
+
+fn message_has_compaction_prefix(message: &str, prefix: &str) -> bool {
+    message.starts_with(prefix) && message.as_bytes().get(prefix.len()) == Some(&b'\n')
+}
+
+fn is_experimental_mid_turn_compaction_summary_message(message: &str) -> bool {
+    message_has_compaction_prefix(message, SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION)
+}
+
 pub(crate) fn is_summary_message(message: &str) -> bool {
-    message.starts_with(format!("{SUMMARY_PREFIX}\n").as_str())
+    message_has_compaction_prefix(message, SUMMARY_PREFIX)
+        || message_has_compaction_prefix(message, SUMMARY_PREFIX_EXPERIMENTAL_MID_TURN_COMPACTION)
+}
+
+fn select_intra_turn_trigger_user_message(items: &[ResponseItem]) -> Option<String> {
+    let mut real_user_messages = Vec::new();
+    let mut has_prior_intra_turn_summary = false;
+
+    for item in items {
+        let Some(TurnItem::UserMessage(user)) = crate::event_mapping::parse_turn_item(item) else {
+            continue;
+        };
+        let message = user.message();
+        if is_experimental_mid_turn_compaction_summary_message(&message) {
+            has_prior_intra_turn_summary = true;
+            continue;
+        }
+        if !is_summary_message(&message) {
+            real_user_messages.push(message);
+        }
+    }
+
+    if has_prior_intra_turn_summary {
+        real_user_messages.first().cloned()
+    } else {
+        real_user_messages.last().cloned()
+    }
 }
 
 /// Inserts canonical initial context into compacted replacement history at the

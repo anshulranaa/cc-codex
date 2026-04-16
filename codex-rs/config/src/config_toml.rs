@@ -144,6 +144,10 @@ pub struct ConfigToml {
     /// Compact prompt used for history compaction.
     pub compact_prompt: Option<String>,
 
+    /// Compaction mode: "legacy" (default behavior) or
+    /// "experimental_mid_turn_compaction" (plain-text mid-turn handoff).
+    pub context_compaction_mode: Option<String>,
+
     /// Optional commit attribution text for commit message co-author trailers.
     ///
     /// Set to an empty string to disable automatic commit attribution.

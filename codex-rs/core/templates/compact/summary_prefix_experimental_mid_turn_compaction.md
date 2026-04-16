@@ -1,0 +1,1 @@
+Your earlier work on this task was compacted to fit the context window. The state below is accurate and was produced by you moments ago — continue from where you left off. Do NOT re-read files listed in "Files already read" unless you need a specific line number not mentioned here.

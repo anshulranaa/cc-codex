@@ -6829,6 +6829,21 @@ async fn run_auto_compact(
     reason: CompactionReason,
     phase: CompactionPhase,
 ) -> CodexResult<()> {
+    if matches!(phase, CompactionPhase::MidTurn)
+        && matches!(
+            turn_context.config.context_compaction_mode.as_deref(),
+            Some("experimental_mid_turn_compaction")
+        )
+    {
+        return crate::compact::run_intra_turn_compact_task(
+            Arc::clone(sess),
+            Arc::clone(turn_context),
+            reason,
+            phase,
+        )
+        .await;
+    }
+
     if should_use_remote_compact_task(&turn_context.provider) {
         run_inline_remote_auto_compact_task(
             Arc::clone(sess),

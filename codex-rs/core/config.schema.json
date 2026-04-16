@@ -2148,6 +2148,10 @@
       "description": "Compact prompt used for history compaction.",
       "type": "string"
     },
+    "context_compaction_mode": {
+      "description": "Compaction mode: \"legacy\" (default behavior) or \"experimental_mid_turn_compaction\" (plain-text mid-turn handoff).",
+      "type": "string"
+    },
     "default_permissions": {
       "description": "Default named permissions profile to apply from the `[permissions]` table.",
       "type": "string"

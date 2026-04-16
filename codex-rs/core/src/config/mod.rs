@@ -299,6 +299,9 @@ pub struct Config {
     /// Compact prompt override.
     pub compact_prompt: Option<String>,
 
+    /// Compaction mode: "legacy" or "experimental_mid_turn_compaction".
+    pub context_compaction_mode: Option<String>,
+
     /// Optional commit attribution text for commit message co-author trailers.
     ///
     /// - `None`: use default attribution (`Codex <noreply@openai.com>`)
@@ -2049,6 +2052,7 @@ impl Config {
             personality,
             developer_instructions,
             compact_prompt,
+            context_compaction_mode: cfg.context_compaction_mode,
             commit_attribution,
             include_permissions_instructions,
             include_apps_instructions,
