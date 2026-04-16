@@ -1,17 +1,16 @@
 use super::SkillLoadOutcome;
 use super::SkillMetadata;
-use super::canonicalize_if_exists;
 use super::detect_skill_doc_read;
 use super::detect_skill_script_run;
+use super::normalize_path;
 use super::script_run_token;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::test_support::PathBufExt;
-use codex_utils_absolute_path::test_support::test_path_buf;
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-fn test_skill_metadata(skill_doc_path: AbsolutePathBuf) -> SkillMetadata {
+fn test_skill_metadata(skill_doc_path: PathBuf) -> SkillMetadata {
     SkillMetadata {
         name: "test-skill".to_string(),
         description: "test".to_string(),
@@ -22,10 +21,6 @@ fn test_skill_metadata(skill_doc_path: AbsolutePathBuf) -> SkillMetadata {
         path_to_skills_md: skill_doc_path,
         scope: codex_protocol::protocol::SkillScope::User,
     }
-}
-
-fn test_path_display(unix_path: &str) -> String {
-    test_path_buf(unix_path).display().to_string()
 }
 
 #[test]
@@ -52,8 +47,8 @@ fn script_run_detection_excludes_python_c() {
 
 #[test]
 fn skill_doc_read_detection_matches_absolute_path() {
-    let skill_doc_path = test_path_buf("/tmp/skill-test/SKILL.md").abs();
-    let normalized_skill_doc_path = canonicalize_if_exists(&skill_doc_path);
+    let skill_doc_path = PathBuf::from("/tmp/skill-test/SKILL.md");
+    let normalized_skill_doc_path = normalize_path(skill_doc_path.as_path());
     let skill = test_skill_metadata(skill_doc_path);
     let outcome = SkillLoadOutcome {
         implicit_skills_by_scripts_dir: Arc::new(HashMap::new()),
@@ -63,11 +58,11 @@ fn skill_doc_read_detection_matches_absolute_path() {
 
     let tokens = vec![
         "cat".to_string(),
-        test_path_display("/tmp/skill-test/SKILL.md"),
+        "/tmp/skill-test/SKILL.md".to_string(),
         "|".to_string(),
         "head".to_string(),
     ];
-    let found = detect_skill_doc_read(&outcome, &tokens, &test_path_buf("/tmp").abs());
+    let found = detect_skill_doc_read(&outcome, &tokens, Path::new("/tmp"));
 
     assert_eq!(
         found.map(|value| value.name),
@@ -77,8 +72,8 @@ fn skill_doc_read_detection_matches_absolute_path() {
 
 #[test]
 fn skill_script_run_detection_matches_relative_path_from_skill_root() {
-    let skill_doc_path = test_path_buf("/tmp/skill-test/SKILL.md").abs();
-    let scripts_dir = canonicalize_if_exists(&test_path_buf("/tmp/skill-test/scripts").abs());
+    let skill_doc_path = PathBuf::from("/tmp/skill-test/SKILL.md");
+    let scripts_dir = normalize_path(Path::new("/tmp/skill-test/scripts"));
     let skill = test_skill_metadata(skill_doc_path);
     let outcome = SkillLoadOutcome {
         implicit_skills_by_scripts_dir: Arc::new(HashMap::from([(scripts_dir, skill)])),
@@ -90,7 +85,7 @@ fn skill_script_run_detection_matches_relative_path_from_skill_root() {
         "scripts/fetch_comments.py".to_string(),
     ];
 
-    let found = detect_skill_script_run(&outcome, &tokens, &test_path_buf("/tmp/skill-test").abs());
+    let found = detect_skill_script_run(&outcome, &tokens, Path::new("/tmp/skill-test"));
 
     assert_eq!(
         found.map(|value| value.name),
@@ -100,8 +95,8 @@ fn skill_script_run_detection_matches_relative_path_from_skill_root() {
 
 #[test]
 fn skill_script_run_detection_matches_absolute_path_from_any_workdir() {
-    let skill_doc_path = test_path_buf("/tmp/skill-test/SKILL.md").abs();
-    let scripts_dir = canonicalize_if_exists(&test_path_buf("/tmp/skill-test/scripts").abs());
+    let skill_doc_path = PathBuf::from("/tmp/skill-test/SKILL.md");
+    let scripts_dir = normalize_path(Path::new("/tmp/skill-test/scripts"));
     let skill = test_skill_metadata(skill_doc_path);
     let outcome = SkillLoadOutcome {
         implicit_skills_by_scripts_dir: Arc::new(HashMap::from([(scripts_dir, skill)])),
@@ -110,10 +105,10 @@ fn skill_script_run_detection_matches_absolute_path_from_any_workdir() {
     };
     let tokens = vec![
         "python3".to_string(),
-        test_path_display("/tmp/skill-test/scripts/fetch_comments.py"),
+        "/tmp/skill-test/scripts/fetch_comments.py".to_string(),
     ];
 
-    let found = detect_skill_script_run(&outcome, &tokens, &test_path_buf("/tmp/other").abs());
+    let found = detect_skill_script_run(&outcome, &tokens, Path::new("/tmp/other"));
 
     assert_eq!(
         found.map(|value| value.name),

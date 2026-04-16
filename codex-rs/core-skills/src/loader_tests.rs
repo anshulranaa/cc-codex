@@ -4,25 +4,18 @@ use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigRequirements;
 use codex_config::ConfigRequirementsToml;
-use codex_exec_server::LOCAL_FS;
 use codex_protocol::protocol::Product;
 use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::test_support::PathBufExt;
-use codex_utils_absolute_path::test_support::PathExt;
-use dunce::canonicalize as canonicalize_path;
 use pretty_assertions::assert_eq;
-use std::fs;
 use std::path::Path;
-use std::path::PathBuf;
-use std::sync::Arc;
 use tempfile::TempDir;
 use toml::Value as TomlValue;
 
 const REPO_ROOT_CONFIG_DIR_NAME: &str = ".codex";
 
 struct TestConfig {
-    cwd: AbsolutePathBuf,
+    cwd: PathBuf,
     config_layer_stack: ConfigLayerStack,
 }
 
@@ -31,7 +24,7 @@ async fn make_config(codex_home: &TempDir) -> TestConfig {
 }
 
 fn config_file(path: PathBuf) -> AbsolutePathBuf {
-    path.abs()
+    AbsolutePathBuf::from_absolute_path(path).expect("config file path should be absolute")
 }
 
 fn project_layers_for_cwd(cwd: &Path) -> Vec<ConfigLayerEntry> {
@@ -70,7 +63,8 @@ fn project_layers_for_cwd(cwd: &Path) -> Vec<ConfigLayerEntry> {
             dot_codex.is_dir().then(|| {
                 ConfigLayerEntry::new(
                     ConfigLayerSource::Project {
-                        dot_codex_folder: dot_codex.abs(),
+                        dot_codex_folder: AbsolutePathBuf::from_absolute_path(dot_codex)
+                            .expect("project .codex path should be absolute"),
                     },
                     TomlValue::Table(toml::map::Map::new()),
                 )
@@ -105,9 +99,8 @@ async fn make_config_for_cwd(codex_home: &TempDir, cwd: PathBuf) -> TestConfig {
     ];
     layers.extend(project_layers_for_cwd(&cwd));
 
-    let cwd_abs = cwd.abs();
     TestConfig {
-        cwd: cwd_abs,
+        cwd,
         config_layer_stack: ConfigLayerStack::new(
             layers,
             ConfigRequirements::default(),
@@ -117,18 +110,14 @@ async fn make_config_for_cwd(codex_home: &TempDir, cwd: PathBuf) -> TestConfig {
     }
 }
 
-async fn load_skills_for_test(config: &TestConfig) -> SkillLoadOutcome {
+fn load_skills_for_test(config: &TestConfig) -> SkillLoadOutcome {
     // Keep unit tests hermetic by never scanning the real `$HOME/.agents/skills`.
-    super::load_skills_from_roots(
-        super::skill_roots_from_layer_stack(
-            Arc::clone(&LOCAL_FS),
-            &config.config_layer_stack,
-            &config.cwd,
-            /*home_dir*/ None,
-        )
-        .await,
-    )
-    .await
+    super::load_skills_from_roots(super::skill_roots_with_home_dir(
+        &config.config_layer_stack,
+        &config.cwd,
+        /*home_dir*/ None,
+        Vec::new(),
+    ))
 }
 
 fn mark_as_git_repo(dir: &Path) {
@@ -137,14 +126,12 @@ fn mark_as_git_repo(dir: &Path) {
     fs::write(dir.join(".git"), "gitdir: fake\n").unwrap();
 }
 
-fn normalized(path: &Path) -> AbsolutePathBuf {
-    canonicalize_path(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .abs()
+fn normalized(path: &Path) -> PathBuf {
+    canonicalize_path(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-#[tokio::test]
-async fn skill_roots_from_layer_stack_maps_user_to_user_and_system_cache_and_system_to_admin()
+#[test]
+fn skill_roots_from_layer_stack_maps_user_to_user_and_system_cache_and_system_to_admin()
 -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
 
@@ -155,8 +142,8 @@ async fn skill_roots_from_layer_stack_maps_user_to_user_and_system_cache_and_sys
     fs::create_dir_all(&user_folder)?;
 
     // The file path doesn't need to exist; it's only used to derive the config folder.
-    let system_file = system_folder.join("config.toml").abs();
-    let user_file = user_folder.join("config.toml").abs();
+    let system_file = AbsolutePathBuf::from_absolute_path(system_folder.join("config.toml"))?;
+    let user_file = AbsolutePathBuf::from_absolute_path(user_folder.join("config.toml"))?;
 
     let layers = vec![
         ConfigLayerEntry::new(
@@ -174,17 +161,10 @@ async fn skill_roots_from_layer_stack_maps_user_to_user_and_system_cache_and_sys
         ConfigRequirementsToml::default(),
     )?;
 
-    let home_folder_abs = home_folder.abs();
-    let got = skill_roots_from_layer_stack(
-        Arc::clone(&LOCAL_FS),
-        &stack,
-        &home_folder_abs,
-        Some(&home_folder_abs),
-    )
-    .await
-    .into_iter()
-    .map(|root| (root.scope, root.path.to_path_buf()))
-    .collect::<Vec<_>>();
+    let got = skill_roots_from_layer_stack(&stack, Some(&home_folder))
+        .into_iter()
+        .map(|root| (root.scope, root.path))
+        .collect::<Vec<_>>();
 
     assert_eq!(
         got,
@@ -205,8 +185,8 @@ async fn skill_roots_from_layer_stack_maps_user_to_user_and_system_cache_and_sys
     Ok(())
 }
 
-#[tokio::test]
-async fn skill_roots_from_layer_stack_includes_disabled_project_layers() -> anyhow::Result<()> {
+#[test]
+fn skill_roots_from_layer_stack_includes_disabled_project_layers() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
 
     let home_folder = tmp.path().join("home");
@@ -217,8 +197,8 @@ async fn skill_roots_from_layer_stack_includes_disabled_project_layers() -> anyh
     let dot_codex = project_root.join(".codex");
     fs::create_dir_all(&dot_codex)?;
 
-    let user_file = user_folder.join("config.toml").abs();
-    let project_dot_codex = dot_codex.abs();
+    let user_file = AbsolutePathBuf::from_absolute_path(user_folder.join("config.toml"))?;
+    let project_dot_codex = AbsolutePathBuf::from_absolute_path(&dot_codex)?;
 
     let layers = vec![
         ConfigLayerEntry::new(
@@ -239,18 +219,10 @@ async fn skill_roots_from_layer_stack_includes_disabled_project_layers() -> anyh
         ConfigRequirementsToml::default(),
     )?;
 
-    let home_folder_abs = home_folder.abs();
-    let project_root_abs = project_root.abs();
-    let got = skill_roots_from_layer_stack(
-        Arc::clone(&LOCAL_FS),
-        &stack,
-        &project_root_abs,
-        Some(&home_folder_abs),
-    )
-    .await
-    .into_iter()
-    .map(|root| (root.scope, root.path.to_path_buf()))
-    .collect::<Vec<_>>();
+    let got = skill_roots_from_layer_stack(&stack, Some(&home_folder))
+        .into_iter()
+        .map(|root| (root.scope, root.path))
+        .collect::<Vec<_>>();
 
     assert_eq!(
         got,
@@ -271,15 +243,15 @@ async fn skill_roots_from_layer_stack_includes_disabled_project_layers() -> anyh
     Ok(())
 }
 
-#[tokio::test]
-async fn loads_skills_from_home_agents_dir_for_user_scope() -> anyhow::Result<()> {
+#[test]
+fn loads_skills_from_home_agents_dir_for_user_scope() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
 
     let home_folder = tmp.path().join("home");
     let user_folder = home_folder.join("codex");
     fs::create_dir_all(&user_folder)?;
 
-    let user_file = user_folder.join("config.toml").abs();
+    let user_file = AbsolutePathBuf::from_absolute_path(user_folder.join("config.toml"))?;
     let layers = vec![ConfigLayerEntry::new(
         ConfigLayerSource::User { file: user_file },
         TomlValue::Table(toml::map::Map::new()),
@@ -297,15 +269,7 @@ async fn loads_skills_from_home_agents_dir_for_user_scope() -> anyhow::Result<()
         "from home agents",
     );
 
-    let home_folder_abs = home_folder.abs();
-    let roots = skill_roots_from_layer_stack(
-        Arc::clone(&LOCAL_FS),
-        &stack,
-        &home_folder_abs,
-        Some(&home_folder_abs),
-    )
-    .await;
-    let outcome = load_skills_from_roots(roots).await;
+    let outcome = load_skills_from_roots(skill_roots_from_layer_stack(&stack, Some(&home_folder)));
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -419,7 +383,7 @@ async fn loads_skill_dependencies_metadata_from_yaml() {
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -497,7 +461,7 @@ interface:
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -546,7 +510,7 @@ policy:
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -578,7 +542,7 @@ policy: {}
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -617,7 +581,7 @@ policy:
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -655,7 +619,7 @@ async fn accepts_icon_paths_under_assets_dir() {
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -702,7 +666,7 @@ async fn ignores_invalid_brand_color() {
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -748,7 +712,7 @@ async fn ignores_default_prompt_over_max_length() {
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -796,7 +760,7 @@ async fn drops_interface_when_icons_are_invalid() {
     );
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -840,7 +804,7 @@ async fn loads_skills_via_symlinked_subdir_for_user_scope() {
     symlink_dir(shared.path(), &codex_home.path().join("skills/shared"));
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -875,7 +839,7 @@ async fn ignores_symlinked_skill_file_for_user_scope() {
     symlink_file(&shared_skill_path, &skill_dir.join(SKILLS_FILENAME));
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -899,7 +863,7 @@ async fn does_not_loop_on_symlink_cycle_for_user_scope() {
     let skill_path = write_skill_at(&cycle_dir, "demo", "cycle-skill", "still loads");
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -921,9 +885,9 @@ async fn does_not_loop_on_symlink_cycle_for_user_scope() {
     );
 }
 
-#[tokio::test]
+#[test]
 #[cfg(unix)]
-async fn loads_skills_via_symlinked_subdir_for_admin_scope() {
+fn loads_skills_via_symlinked_subdir_for_admin_scope() {
     let admin_root = tempfile::tempdir().expect("tempdir");
     let shared = tempfile::tempdir().expect("tempdir");
 
@@ -933,11 +897,9 @@ async fn loads_skills_via_symlinked_subdir_for_admin_scope() {
     symlink_dir(shared.path(), &admin_root.path().join("shared"));
 
     let outcome = load_skills_from_roots([SkillRoot {
-        path: admin_root.path().abs(),
+        path: admin_root.path().to_path_buf(),
         scope: SkillScope::Admin,
-        file_system: Arc::clone(&LOCAL_FS),
-    }])
-    .await;
+    }]);
 
     assert!(
         outcome.errors.is_empty(),
@@ -976,7 +938,7 @@ async fn loads_skills_via_symlinked_subdir_for_repo_scope() {
     symlink_dir(shared.path(), &repo_skills_root.join("shared"));
 
     let cfg = make_config_for_cwd(&codex_home, repo_dir.path().to_path_buf()).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -1011,11 +973,9 @@ async fn system_scope_ignores_symlinked_subdir() {
     symlink_dir(shared.path(), &system_root.join("shared"));
 
     let outcome = load_skills_from_roots([SkillRoot {
-        path: system_root.abs(),
+        path: system_root,
         scope: SkillScope::System,
-        file_system: Arc::clone(&LOCAL_FS),
-    }])
-    .await;
+    }]);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1043,11 +1003,9 @@ async fn respects_max_scan_depth_for_user_scope() {
 
     let skills_root = codex_home.path().join("skills");
     let outcome = load_skills_from_roots([SkillRoot {
-        path: skills_root.abs(),
+        path: skills_root,
         scope: SkillScope::User,
-        file_system: Arc::clone(&LOCAL_FS),
-    }])
-    .await;
+    }]);
 
     assert!(
         outcome.errors.is_empty(),
@@ -1075,7 +1033,7 @@ async fn loads_valid_skill() {
     let skill_path = write_skill(&codex_home, "demo", "demo-skill", "does things\ncarefully");
     let cfg = make_config(&codex_home).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1106,7 +1064,7 @@ async fn falls_back_to_directory_name_when_skill_name_is_missing() {
     );
     let cfg = make_config(&codex_home).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
@@ -1145,11 +1103,9 @@ async fn namespaces_plugin_skills_using_plugin_name() {
     .unwrap();
 
     let outcome = load_skills_from_roots([SkillRoot {
-        path: plugin_root.join("skills").abs(),
+        path: plugin_root.join("skills"),
         scope: SkillScope::User,
-        file_system: Arc::clone(&LOCAL_FS),
-    }])
-    .await;
+    }]);
 
     assert!(
         outcome.errors.is_empty(),
@@ -1181,7 +1137,7 @@ async fn loads_short_description_from_metadata() {
     fs::write(&skill_path, contents).unwrap();
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1214,7 +1170,7 @@ async fn enforces_short_description_length_limits() {
     fs::write(skill_dir.join(SKILLS_FILENAME), contents).unwrap();
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert_eq!(outcome.skills.len(), 0);
     assert_eq!(outcome.errors.len(), 1);
     assert!(
@@ -1243,7 +1199,7 @@ async fn skips_hidden_and_invalid() {
     fs::write(invalid_dir.join(SKILLS_FILENAME), "---\nname: bad").unwrap();
 
     let cfg = make_config(&codex_home).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert_eq!(outcome.skills.len(), 0);
     assert_eq!(outcome.errors.len(), 1);
     assert!(
@@ -1261,7 +1217,7 @@ async fn enforces_length_limits() {
     write_skill(&codex_home, "max-len", "max-len", &max_desc);
     let cfg = make_config(&codex_home).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1271,7 +1227,7 @@ async fn enforces_length_limits() {
 
     let too_long_desc = "\u{1F4A1}".repeat(MAX_DESCRIPTION_LEN + 1);
     write_skill(&codex_home, "too-long", "too-long", &too_long_desc);
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert_eq!(outcome.skills.len(), 1);
     assert_eq!(outcome.errors.len(), 1);
     assert!(
@@ -1293,7 +1249,7 @@ async fn loads_skills_from_repo_root() {
     let skill_path = write_skill_at(&skills_root, "repo", "repo-skill", "from repo");
     let cfg = make_config_for_cwd(&codex_home, repo_dir.path().to_path_buf()).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1328,7 +1284,7 @@ async fn loads_skills_from_agents_dir_without_codex_dir() {
     );
     let cfg = make_config_for_cwd(&codex_home, repo_dir.path().to_path_buf()).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1380,7 +1336,7 @@ async fn loads_skills_from_all_codex_dirs_under_project_root() {
 
     let cfg = make_config_for_cwd(&codex_home, nested_dir).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1430,7 +1386,7 @@ async fn loads_skills_from_codex_dir_when_not_git_repo() {
 
     let cfg = make_config_for_cwd(&codex_home, work_dir.path().to_path_buf()).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1459,17 +1415,14 @@ async fn deduplicates_by_path_preferring_first_root() {
 
     let outcome = load_skills_from_roots([
         SkillRoot {
-            path: root.path().abs(),
+            path: root.path().to_path_buf(),
             scope: SkillScope::Repo,
-            file_system: Arc::clone(&LOCAL_FS),
         },
         SkillRoot {
-            path: root.path().abs(),
+            path: root.path().to_path_buf(),
             scope: SkillScope::User,
-            file_system: Arc::clone(&LOCAL_FS),
         },
-    ])
-    .await;
+    ]);
 
     assert!(
         outcome.errors.is_empty(),
@@ -1510,7 +1463,7 @@ async fn keeps_duplicate_names_from_repo_and_user() {
 
     let cfg = make_config_for_cwd(&codex_home, repo_dir.path().to_path_buf()).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1573,15 +1526,16 @@ async fn keeps_duplicate_names_from_nested_codex_dirs() {
     );
 
     let cfg = make_config_for_cwd(&codex_home, nested_dir).await;
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
 
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
         outcome.errors
     );
-    let root_path = normalized(&root_skill_path);
-    let nested_path = normalized(&nested_skill_path);
+    let root_path = canonicalize_path(&root_skill_path).unwrap_or_else(|_| root_skill_path.clone());
+    let nested_path =
+        canonicalize_path(&nested_skill_path).unwrap_or_else(|_| nested_skill_path.clone());
     let (first_path, second_path, first_description, second_description) =
         if root_path <= nested_path {
             (root_path, nested_path, "from root", "from nested")
@@ -1635,7 +1589,7 @@ async fn repo_skills_search_does_not_escape_repo_root() {
 
     let cfg = make_config_for_cwd(&codex_home, repo_dir).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1664,7 +1618,7 @@ async fn loads_skills_when_cwd_is_file_in_repo() {
 
     let cfg = make_config_for_cwd(&codex_home, file_path).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1704,7 +1658,7 @@ async fn non_git_repo_skills_search_does_not_walk_parents() {
 
     let cfg = make_config_for_cwd(&codex_home, nested_dir).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1722,7 +1676,7 @@ async fn loads_skills_from_system_cache_when_present() {
 
     let cfg = make_config_for_cwd(&codex_home, work_dir.path().to_path_buf()).await;
 
-    let outcome = load_skills_for_test(&cfg).await;
+    let outcome = load_skills_for_test(&cfg);
     assert!(
         outcome.errors.is_empty(),
         "unexpected errors: {:?}",
@@ -1748,16 +1702,10 @@ async fn skill_roots_include_admin_with_lowest_priority() {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let cfg = make_config(&codex_home).await;
 
-    let scopes: Vec<SkillScope> = super::skill_roots(
-        Some(Arc::clone(&LOCAL_FS)),
-        &cfg.config_layer_stack,
-        &cfg.cwd,
-        Vec::new(),
-    )
-    .await
-    .into_iter()
-    .map(|root| root.scope)
-    .collect();
+    let scopes: Vec<SkillScope> = super::skill_roots(&cfg.config_layer_stack, &cfg.cwd, Vec::new())
+        .into_iter()
+        .map(|root| root.scope)
+        .collect();
     let mut expected = vec![SkillScope::User, SkillScope::System];
     if home_dir().is_some() {
         expected.insert(1, SkillScope::User);

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::codex::Session;
@@ -13,7 +15,6 @@ use codex_protocol::protocol::SkillScope;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::warn;
 
 pub use codex_core_skills::SkillDependencyInfo;
@@ -42,10 +43,10 @@ pub use codex_core_skills::system;
 
 pub(crate) fn skills_load_input_from_config(
     config: &Config,
-    effective_skill_roots: Vec<AbsolutePathBuf>,
+    effective_skill_roots: Vec<PathBuf>,
 ) -> SkillsLoadInput {
     SkillsLoadInput::new(
-        config.cwd.clone(),
+        config.cwd.clone().to_path_buf(),
         effective_skill_roots,
         config.config_layer_stack.clone(),
         config.bundled_skills_enabled(),
@@ -171,7 +172,7 @@ pub(crate) async fn maybe_emit_implicit_skill_invocation(
     sess: &Session,
     turn_context: &TurnContext,
     command: &str,
-    workdir: &AbsolutePathBuf,
+    workdir: &Path,
 ) {
     let Some(candidate) = detect_implicit_skill_invocation_for_command(
         turn_context.turn_skills.outcome.as_ref(),
@@ -183,7 +184,7 @@ pub(crate) async fn maybe_emit_implicit_skill_invocation(
     let invocation = SkillInvocation {
         skill_name: candidate.name,
         skill_scope: candidate.scope,
-        skill_path: candidate.path_to_skills_md.to_path_buf(),
+        skill_path: candidate.path_to_skills_md,
         invocation_type: InvocationType::Implicit,
     };
     let skill_scope = match invocation.skill_scope {

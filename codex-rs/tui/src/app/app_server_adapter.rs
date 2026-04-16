@@ -158,12 +158,8 @@ impl App {
     ) {
         match &notification {
             ServerNotification::ServerRequestResolved(notification) => {
-                if let Some(request) = self
-                    .pending_app_server_requests
-                    .resolve_notification(&notification.request_id)
-                {
-                    self.chat_widget.dismiss_app_server_request(&request);
-                }
+                self.pending_app_server_requests
+                    .resolve_notification(&notification.request_id);
             }
             ServerNotification::McpServerStatusUpdated(_) => {
                 self.refresh_mcp_startup_expected_servers_from_config();
@@ -389,10 +385,7 @@ fn server_notification_thread_target(
         ServerNotification::ThreadRealtimeItemAdded(notification) => {
             Some(notification.thread_id.as_str())
         }
-        ServerNotification::ThreadRealtimeTranscriptDelta(notification) => {
-            Some(notification.thread_id.as_str())
-        }
-        ServerNotification::ThreadRealtimeTranscriptDone(notification) => {
+        ServerNotification::ThreadRealtimeTranscriptUpdated(notification) => {
             Some(notification.thread_id.as_str())
         }
         ServerNotification::ThreadRealtimeOutputAudioDelta(notification) => {
@@ -1065,9 +1058,8 @@ mod tests {
     use codex_protocol::protocol::SessionSource;
     use codex_protocol::protocol::TurnAbortReason;
     use codex_protocol::protocol::TurnAbortedEvent;
-    use codex_utils_absolute_path::test_support::PathBufExt;
-    use codex_utils_absolute_path::test_support::test_path_buf;
     use pretty_assertions::assert_eq;
+    use std::path::PathBuf;
 
     #[test]
     fn bridges_completed_agent_messages_from_server_notifications() {
@@ -1165,7 +1157,7 @@ mod tests {
         let item = ThreadItem::CommandExecution {
             id: "cmd-1".to_string(),
             command: "printf 'hello world\\n'".to_string(),
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: PathBuf::from("/tmp"),
             process_id: None,
             source: CommandExecutionSource::UserShell,
             status: CommandExecutionStatus::InProgress,
@@ -1196,7 +1188,7 @@ mod tests {
             begin.command,
             vec!["printf".to_string(), "hello world\\n".to_string()]
         );
-        assert_eq!(begin.cwd.as_path(), test_path_buf("/tmp").as_path());
+        assert_eq!(begin.cwd, PathBuf::from("/tmp"));
         assert_eq!(begin.source, ExecCommandSource::UserShell);
 
         let (_, delta_events) =
@@ -1221,7 +1213,7 @@ mod tests {
         let completed_item = ThreadItem::CommandExecution {
             id: "cmd-1".to_string(),
             command: "printf 'hello world\\n'".to_string(),
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: PathBuf::from("/tmp"),
             process_id: None,
             source: CommandExecutionSource::UserShell,
             status: CommandExecutionStatus::Completed,
@@ -1258,7 +1250,7 @@ mod tests {
         let item = ThreadItem::CommandExecution {
             id: "cmd-1".to_string(),
             command: r#"C:\Program Files\Git\bin\bash.exe -lc "echo hi""#.to_string(),
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: PathBuf::from("C:\\repo"),
             process_id: None,
             source: CommandExecutionSource::UserShell,
             status: CommandExecutionStatus::InProgress,
@@ -1294,7 +1286,7 @@ mod tests {
             updated_at: 1,
             status: ThreadStatus::Idle,
             path: None,
-            cwd: test_path_buf("/tmp").abs(),
+            cwd: PathBuf::from("/tmp"),
             cli_version: "test".to_string(),
             source: SessionSource::Cli.into(),
             agent_nickname: None,
@@ -1306,7 +1298,7 @@ mod tests {
                 items: vec![ThreadItem::CommandExecution {
                     id: "cmd-1".to_string(),
                     command: "printf 'hello world\\n'".to_string(),
-                    cwd: test_path_buf("/tmp").abs(),
+                    cwd: PathBuf::from("/tmp"),
                     process_id: None,
                     source: CommandExecutionSource::UserShell,
                     status: CommandExecutionStatus::Completed,
@@ -1470,7 +1462,7 @@ mod tests {
                 updated_at: 0,
                 status: ThreadStatus::Idle,
                 path: None,
-                cwd: test_path_buf("/tmp/project").abs(),
+                cwd: PathBuf::from("/tmp/project"),
                 cli_version: "test".to_string(),
                 source: SessionSource::Cli.into(),
                 agent_nickname: None,

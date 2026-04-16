@@ -279,10 +279,6 @@ impl RolloutRecorder {
         let codex_home = config.codex_home();
         let state_db_ctx = state_db::get_state_db(config).await;
 
-        // Search is the SQLite-optimized path and assumes a DB marked backfill-complete is
-        // actually populated enough to answer the query. If unmigrated rollout files still exist
-        // on disk, the repair path below may or may not run and catch them depending on whether
-        // SQLite already has another matching search hit.
         if search_term.is_some()
             && let Some(db_page) = state_db::list_threads_db(
                 state_db_ctx.as_deref(),
@@ -791,11 +787,17 @@ fn precompute_log_file_info(
     config: &impl RolloutConfigView,
     conversation_id: ThreadId,
 ) -> std::io::Result<LogFileInfo> {
-    // Resolve ~/.codex/sessions/YYYY/MM/DD path.
+    // Resolve sessions root: use CODEX_SESSIONS_DIR env var if set,
+    // otherwise fall back to ~/.codex/sessions.
     let timestamp = OffsetDateTime::now_local()
         .map_err(|e| IoError::other(format!("failed to get local time: {e}")))?;
-    let mut dir = config.codex_home().to_path_buf();
-    dir.push(SESSIONS_SUBDIR);
+    let mut dir = if let Ok(custom) = std::env::var("CODEX_SESSIONS_DIR") {
+        PathBuf::from(custom)
+    } else {
+        let mut d = config.codex_home().to_path_buf();
+        d.push(SESSIONS_SUBDIR);
+        d
+    };
     dir.push(timestamp.year().to_string());
     dir.push(format!("{:02}", u8::from(timestamp.month())));
     dir.push(format!("{:02}", timestamp.day()));
@@ -1256,7 +1258,7 @@ impl From<codex_state::ThreadsPage> for ThreadsPage {
                 model_provider: Some(item.model_provider),
                 cli_version: Some(item.cli_version),
                 created_at: Some(item.created_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-                updated_at: Some(item.updated_at.to_rfc3339_opts(SecondsFormat::Millis, true)),
+                updated_at: Some(item.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
             })
             .collect();
         Self {

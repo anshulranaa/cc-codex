@@ -115,7 +115,6 @@ impl ExecutorFileSystem for RemoteFileSystem {
         Ok(FileMetadata {
             is_directory: response.is_directory,
             is_file: response.is_file,
-            is_symlink: response.is_symlink,
             created_at_ms: response.created_at_ms,
             modified_at_ms: response.modified_at_ms,
         })

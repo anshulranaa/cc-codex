@@ -30,8 +30,10 @@ use codex_config::config_toml::validate_model_providers;
 use codex_config::profile_toml::ConfigProfile;
 use codex_config::types::ApprovalsReviewer;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_config::types::CompactionBackend;
 use codex_config::types::DEFAULT_OTEL_ENVIRONMENT;
 use codex_config::types::History;
+use codex_config::types::InlineCompactionVariant;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerDisabledReason;
 use codex_config::types::McpServerTransportConfig;
@@ -169,14 +171,13 @@ fn resolve_mcp_oauth_credentials_store_mode(
 }
 
 #[cfg(test)]
-pub(crate) async fn test_config() -> Config {
+pub(crate) fn test_config() -> Config {
     let codex_home = tempfile::tempdir().expect("create temp dir");
     Config::load_from_base_config_with_overrides(
         ConfigToml::default(),
         ConfigOverrides::default(),
-        AbsolutePathBuf::from_absolute_path(codex_home.path()).expect("temp dir should resolve"),
+        codex_home.path().to_path_buf(),
     )
-    .await
     .expect("load default test config")
 }
 
@@ -273,7 +274,7 @@ pub struct Config {
     pub user_instructions: Option<String>,
 
     /// Path to the global AGENTS file loaded into `user_instructions`.
-    pub user_instructions_path: Option<AbsolutePathBuf>,
+    pub user_instructions_path: Option<PathBuf>,
 
     /// Base instructions override.
     pub base_instructions: Option<String>,
@@ -298,6 +299,12 @@ pub struct Config {
 
     /// Compact prompt override.
     pub compact_prompt: Option<String>,
+
+    /// Selects which compaction implementation to use at runtime.
+    pub compaction_backend: CompactionBackend,
+
+    /// Selects which inline compaction variant to use when inline compaction is active.
+    pub inline_compaction_variant: InlineCompactionVariant,
 
     /// Optional commit attribution text for commit message co-author trailers.
     ///
@@ -426,7 +433,7 @@ pub struct Config {
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
-    pub codex_home: AbsolutePathBuf,
+    pub codex_home: PathBuf,
 
     /// Directory where Codex stores the SQLite state DB.
     pub sqlite_home: PathBuf,
@@ -617,7 +624,7 @@ impl Default for MultiAgentV2Config {
 
 impl AuthManagerConfig for Config {
     fn codex_home(&self) -> PathBuf {
-        self.codex_home.to_path_buf()
+        self.codex_home.clone()
     }
 
     fn cli_auth_credentials_store_mode(&self) -> AuthCredentialsStoreMode {
@@ -679,10 +686,7 @@ impl ConfigBuilder {
             cloud_requirements,
             fallback_cwd,
         } = self;
-        let codex_home = match codex_home {
-            Some(codex_home) => AbsolutePathBuf::from_absolute_path(codex_home)?,
-            None => find_codex_home()?,
-        };
+        let codex_home = codex_home.map_or_else(find_codex_home, std::io::Result::Ok)?;
         let cli_overrides = cli_overrides.unwrap_or_default();
         let mut harness_overrides = harness_overrides.unwrap_or_default();
         let loader_overrides = loader_overrides.unwrap_or_default();
@@ -727,7 +731,6 @@ impl ConfigBuilder {
             codex_home,
             config_layer_stack,
         )
-        .await
     }
 
     #[cfg(test)]
@@ -749,11 +752,8 @@ impl Config {
         }
     }
 
-    pub async fn to_mcp_config(
-        &self,
-        plugins_manager: &crate::plugins::PluginsManager,
-    ) -> McpConfig {
-        let loaded_plugins = plugins_manager.plugins_for_config(self).await;
+    pub fn to_mcp_config(&self, plugins_manager: &crate::plugins::PluginsManager) -> McpConfig {
+        let loaded_plugins = plugins_manager.plugins_for_config(self);
         let mut configured_mcp_servers = self.mcp_servers.get().clone();
         for (name, plugin_server) in loaded_plugins.effective_mcp_servers() {
             configured_mcp_servers.entry(name).or_insert(plugin_server);
@@ -761,7 +761,7 @@ impl Config {
 
         McpConfig {
             chatgpt_base_url: self.chatgpt_base_url.clone(),
-            codex_home: self.codex_home.to_path_buf(),
+            codex_home: self.codex_home.clone(),
             mcp_oauth_credentials_store_mode: self.mcp_oauth_credentials_store_mode,
             mcp_oauth_callback_port: self.mcp_oauth_callback_port,
             mcp_oauth_callback_url: self.mcp_oauth_callback_url.clone(),
@@ -788,20 +788,16 @@ impl Config {
     }
 
     /// Load a default configuration when user config files are invalid.
-    pub async fn load_default_with_cli_overrides(
+    pub fn load_default_with_cli_overrides(
         cli_overrides: Vec<(String, TomlValue)>,
     ) -> std::io::Result<Self> {
         let codex_home = find_codex_home()?;
-        Self::load_default_with_cli_overrides_for_codex_home(
-            codex_home.to_path_buf(),
-            cli_overrides,
-        )
-        .await
+        Self::load_default_with_cli_overrides_for_codex_home(codex_home, cli_overrides)
     }
 
     /// Load a default configuration for a specific Codex home without reading
     /// user, project, or system config layers.
-    pub async fn load_default_with_cli_overrides_for_codex_home(
+    pub fn load_default_with_cli_overrides_for_codex_home(
         codex_home: PathBuf,
         cli_overrides: Vec<(String, TomlValue)>,
     ) -> std::io::Result<Self> {
@@ -813,7 +809,6 @@ impl Config {
         })?;
         let cli_layer = crate::config_loader::build_cli_overrides_layer(&cli_overrides);
         crate::config_loader::merge_toml_values(&mut merged, &cli_layer);
-        let codex_home = AbsolutePathBuf::from_absolute_path_checked(codex_home)?;
         let config_toml = deserialize_config_toml_with_base(merged, &codex_home)?;
         Self::load_config_with_layer_stack(
             config_toml,
@@ -821,7 +816,6 @@ impl Config {
             codex_home,
             ConfigLayerStack::default(),
         )
-        .await
     }
 
     /// This is a secondary way of creating [Config], which is appropriate when
@@ -1417,24 +1411,22 @@ pub(crate) fn resolve_web_search_mode_for_turn(
 
 impl Config {
     #[cfg(test)]
-    async fn load_from_base_config_with_overrides(
+    fn load_from_base_config_with_overrides(
         cfg: ConfigToml,
         overrides: ConfigOverrides,
-        codex_home: AbsolutePathBuf,
+        codex_home: PathBuf,
     ) -> std::io::Result<Self> {
         // Note this ignores requirements.toml enforcement for tests.
         let config_layer_stack = ConfigLayerStack::default();
-        Self::load_config_with_layer_stack(cfg, overrides, codex_home, config_layer_stack).await
+        Self::load_config_with_layer_stack(cfg, overrides, codex_home, config_layer_stack)
     }
 
-    pub(crate) async fn load_config_with_layer_stack(
+    pub(crate) fn load_config_with_layer_stack(
         cfg: ConfigToml,
         overrides: ConfigOverrides,
-        codex_home: AbsolutePathBuf,
+        codex_home: PathBuf,
         config_layer_stack: ConfigLayerStack,
     ) -> std::io::Result<Self> {
-        // Keep the large config-construction future off small test thread stacks.
-        Box::pin(async move {
         validate_model_providers(&cfg.model_providers)
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
         // Ensure that every field of ConfigRequirements is applied to the final
@@ -1553,7 +1545,6 @@ impl Config {
             .collect();
         let active_project = cfg
             .get_active_project(resolved_cwd.as_path())
-            .await
             .unwrap_or(ProjectConfig { trust_level: None });
         let permission_config_syntax = resolve_permission_config_syntax(
             &config_layer_stack,
@@ -1585,6 +1576,7 @@ impl Config {
         };
         let memories_root = memory_root(&codex_home);
         std::fs::create_dir_all(&memories_root)?;
+        let memories_root = AbsolutePathBuf::from_absolute_path(&memories_root)?;
         if !additional_writable_roots
             .iter()
             .any(|existing| existing == &memories_root)
@@ -1643,15 +1635,13 @@ impl Config {
             )
         } else {
             let configured_network_proxy_config = NetworkProxyConfig::default();
-            let mut sandbox_policy = cfg
-                .derive_sandbox_policy(
-                    sandbox_mode,
-                    config_profile.sandbox_mode,
-                    windows_sandbox_level,
-                    resolved_cwd.as_path(),
-                    Some(&constrained_sandbox_policy),
-                )
-                .await;
+            let mut sandbox_policy = cfg.derive_sandbox_policy(
+                sandbox_mode,
+                config_profile.sandbox_mode,
+                windows_sandbox_level,
+                resolved_cwd.as_path(),
+                Some(&constrained_sandbox_policy),
+            );
             if let SandboxPolicy::WorkspaceWrite { writable_roots, .. } = &mut sandbox_policy {
                 for path in &additional_writable_roots {
                     if !writable_roots.iter().any(|existing| existing == path) {
@@ -1856,6 +1846,14 @@ impl Config {
                 Some(trimmed.to_string())
             }
         });
+        let compaction_backend = config_profile
+            .compaction_backend
+            .or(cfg.compaction_backend)
+            .unwrap_or_default();
+        let inline_compaction_variant = config_profile
+            .inline_compaction_variant
+            .or(cfg.inline_compaction_variant)
+            .unwrap_or_default();
 
         let commit_attribution = cfg.commit_attribution;
 
@@ -1934,7 +1932,11 @@ impl Config {
             .log_dir
             .as_ref()
             .map(AbsolutePathBuf::to_path_buf)
-            .unwrap_or_else(|| codex_home.join("log").to_path_buf());
+            .unwrap_or_else(|| {
+                let mut p = codex_home.clone();
+                p.push("log");
+                p
+            });
         let sqlite_home = cfg
             .sqlite_home
             .as_ref()
@@ -2049,6 +2051,8 @@ impl Config {
             personality,
             developer_instructions,
             compact_prompt,
+            compaction_backend,
+            inline_compaction_variant,
             commit_attribution,
             include_permissions_instructions,
             include_apps_instructions,
@@ -2216,14 +2220,13 @@ impl Config {
             },
         };
         Ok(config)
-        })
-        .await
     }
 
-    fn load_instructions(codex_dir: Option<&AbsolutePathBuf>) -> Option<LoadedUserInstructions> {
+    fn load_instructions(codex_dir: Option<&Path>) -> Option<LoadedUserInstructions> {
         let base = codex_dir?;
         for candidate in [LOCAL_PROJECT_DOC_FILENAME, DEFAULT_PROJECT_DOC_FILENAME] {
-            let path = base.join(candidate);
+            let mut path = base.to_path_buf();
+            path.push(candidate);
             if let Ok(contents) = std::fs::read_to_string(&path) {
                 let trimmed = contents.trim();
                 if !trimmed.is_empty() {
@@ -2293,11 +2296,7 @@ impl Config {
     }
 
     pub fn managed_network_requirements_enabled(&self) -> bool {
-        !matches!(
-            self.permissions.sandbox_policy.get(),
-            SandboxPolicy::DangerFullAccess
-        ) && self
-            .config_layer_stack
+        self.config_layer_stack
             .requirements_toml()
             .network
             .is_some()
@@ -2310,7 +2309,7 @@ impl Config {
 
 struct LoadedUserInstructions {
     contents: String,
-    path: AbsolutePathBuf,
+    path: PathBuf,
 }
 
 pub(crate) fn uses_deprecated_instructions_file(config_layer_stack: &ConfigLayerStack) -> bool {
@@ -2357,7 +2356,7 @@ fn toml_uses_deprecated_instructions_file(value: &TomlValue) -> bool {
 ///   value will be canonicalized and this function will Err otherwise.
 /// - If `CODEX_HOME` is not set, this function does not verify that the
 ///   directory exists.
-pub fn find_codex_home() -> std::io::Result<AbsolutePathBuf> {
+pub fn find_codex_home() -> std::io::Result<PathBuf> {
     codex_utils_home_dir::find_codex_home()
 }
 

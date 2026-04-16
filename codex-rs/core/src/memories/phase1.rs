@@ -477,10 +477,9 @@ mod job {
                 }
             })
             .collect::<Vec<_>>();
-        let serialized = serde_json::to_string(&filtered).map_err(|err| {
+        serde_json::to_string(&filtered).map_err(|err| {
             CodexErr::InvalidRequest(format!("failed to serialize rollout memory: {err}"))
-        })?;
-        Ok(redact_secrets(serialized))
+        })
     }
 
     fn sanitize_response_item_for_memories(item: &ResponseItem) -> Option<ResponseItem> {

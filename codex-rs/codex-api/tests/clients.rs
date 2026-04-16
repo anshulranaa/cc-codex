@@ -91,7 +91,9 @@ impl HttpTransport for RecordingTransport {
 struct NoAuth;
 
 impl AuthProvider for NoAuth {
-    fn add_auth_headers(&self, _headers: &mut HeaderMap) {}
+    fn bearer_token(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -110,14 +112,12 @@ impl StaticAuth {
 }
 
 impl AuthProvider for StaticAuth {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) {
-        let token = &self.token;
-        if let Ok(header) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert(http::header::AUTHORIZATION, header);
-        }
-        if let Ok(header) = HeaderValue::from_str(&self.account_id) {
-            headers.insert("ChatGPT-Account-ID", header);
-        }
+    fn bearer_token(&self) -> Option<String> {
+        Some(self.token.clone())
+    }
+
+    fn account_id(&self) -> Option<String> {
+        Some(self.account_id.clone())
     }
 }
 

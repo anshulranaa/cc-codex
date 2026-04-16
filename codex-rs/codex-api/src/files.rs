@@ -256,14 +256,17 @@ fn authorized_request(
     method: reqwest::Method,
     url: &str,
 ) -> reqwest::RequestBuilder {
-    let mut headers = http::HeaderMap::new();
-    auth.add_auth_headers(&mut headers);
-
     let client = build_reqwest_client();
-    client
+    let mut request = client
         .request(method, url)
-        .timeout(OPENAI_FILE_REQUEST_TIMEOUT)
-        .headers(headers)
+        .timeout(OPENAI_FILE_REQUEST_TIMEOUT);
+    if let Some(token) = auth.bearer_token() {
+        request = request.bearer_auth(token);
+    }
+    if let Some(account_id) = auth.account_id() {
+        request = request.header("chatgpt-account-id", account_id);
+    }
+    request
 }
 
 fn build_reqwest_client() -> reqwest::Client {

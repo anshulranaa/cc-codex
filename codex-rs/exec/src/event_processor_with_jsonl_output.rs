@@ -29,6 +29,7 @@ use crate::exec_events::CollabToolCallItem;
 use crate::exec_events::CollabToolCallStatus;
 use crate::exec_events::CommandExecutionItem;
 use crate::exec_events::CommandExecutionStatus as ExecCommandExecutionStatus;
+use crate::exec_events::ContextCompactionItem;
 use crate::exec_events::ErrorItem;
 use crate::exec_events::FileChangeItem;
 use crate::exec_events::FileUpdateChange;
@@ -156,6 +157,10 @@ impl EventProcessorWithJsonOutput {
                     details: ThreadItemDetails::Reasoning(ReasoningItem { text }),
                 })
             }
+            ThreadItem::ContextCompaction { .. } => Some(ExecThreadItem {
+                id: make_id(),
+                details: ThreadItemDetails::ContextCompaction(ContextCompactionItem {}),
+            }),
             ThreadItem::CommandExecution {
                 command,
                 aggregated_output,

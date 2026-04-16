@@ -2,10 +2,11 @@
 use codex_core::spawn::StdioPolicy;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::test_support::PathBufExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use tokio::fs::create_dir_all;
 use tokio::process::Child;
@@ -13,81 +14,31 @@ use tokio::process::Child;
 #[cfg(target_os = "macos")]
 async fn spawn_command_under_sandbox(
     command: Vec<String>,
-    command_cwd: AbsolutePathBuf,
+    command_cwd: PathBuf,
     sandbox_policy: &SandboxPolicy,
-    sandbox_cwd: &AbsolutePathBuf,
+    sandbox_cwd: &Path,
     stdio_policy: StdioPolicy,
     env: HashMap<String, String>,
 ) -> std::io::Result<Child> {
-    use codex_core::exec::ExecCapturePolicy;
-    use codex_core::exec::ExecParams;
-    use codex_core::exec::build_exec_request;
-    use codex_core::sandboxing::SandboxPermissions;
-    use codex_protocol::config_types::WindowsSandboxLevel;
-    use codex_protocol::permissions::FileSystemSandboxPolicy;
-    use codex_protocol::permissions::NetworkSandboxPolicy;
-    use std::process::Stdio;
-
-    let codex_linux_sandbox_exe = None;
-    let exec_request = build_exec_request(
-        ExecParams {
-            command,
-            cwd: command_cwd,
-            expiration: 1000.into(),
-            capture_policy: ExecCapturePolicy::ShellTool,
-            env,
-            network: None,
-            sandbox_permissions: SandboxPermissions::UseDefault,
-            windows_sandbox_level: WindowsSandboxLevel::Disabled,
-            windows_sandbox_private_desktop: false,
-            justification: None,
-            arg0: None,
-        },
+    use codex_core::seatbelt::spawn_command_under_seatbelt;
+    spawn_command_under_seatbelt(
+        command,
+        command_cwd,
         sandbox_policy,
-        &FileSystemSandboxPolicy::from_legacy_sandbox_policy(sandbox_policy, sandbox_cwd),
-        NetworkSandboxPolicy::from(sandbox_policy),
         sandbox_cwd,
-        &codex_linux_sandbox_exe,
-        /*use_legacy_landlock*/ false,
+        stdio_policy,
+        /*network*/ None,
+        env,
     )
-    .map_err(|err| io::Error::other(err.to_string()))?;
-
-    let (program, args) = exec_request
-        .command
-        .split_first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "command args are empty"))?;
-
-    let mut child = tokio::process::Command::new(program);
-    if let Some(arg0) = exec_request.arg0.as_deref() {
-        child.arg0(arg0);
-    }
-    child.args(args);
-    child.current_dir(exec_request.cwd);
-    child.env_clear();
-    child.envs(exec_request.env);
-
-    match stdio_policy {
-        StdioPolicy::RedirectForShellTool => {
-            child.stdin(Stdio::null());
-            child.stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        StdioPolicy::Inherit => {
-            child
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        }
-    }
-
-    child.kill_on_drop(true).spawn()
+    .await
 }
 
 #[cfg(target_os = "linux")]
 async fn spawn_command_under_sandbox(
     command: Vec<String>,
-    command_cwd: AbsolutePathBuf,
+    command_cwd: PathBuf,
     sandbox_policy: &SandboxPolicy,
-    sandbox_cwd: &AbsolutePathBuf,
+    sandbox_cwd: &Path,
     stdio_policy: StdioPolicy,
     env: HashMap<String, String>,
 ) -> std::io::Result<Child> {
@@ -116,11 +67,13 @@ async fn spawn_command_under_sandbox(
 /// (for example on kernels or container profiles where Landlock is not
 /// enforced).
 async fn linux_sandbox_test_env() -> Option<HashMap<String, String>> {
-    let command_cwd = AbsolutePathBuf::current_dir().ok()?;
+    let command_cwd = std::env::current_dir().ok()?;
     let sandbox_cwd = command_cwd.clone();
     let policy = SandboxPolicy::new_read_only_policy();
 
-    if can_apply_linux_sandbox_policy(&policy, &command_cwd, &sandbox_cwd, HashMap::new()).await {
+    if can_apply_linux_sandbox_policy(&policy, &command_cwd, sandbox_cwd.as_path(), HashMap::new())
+        .await
+    {
         return Some(HashMap::new());
     }
 
@@ -136,13 +89,13 @@ async fn linux_sandbox_test_env() -> Option<HashMap<String, String>> {
 /// Landlock enforcement is actually active.
 async fn can_apply_linux_sandbox_policy(
     policy: &SandboxPolicy,
-    command_cwd: &AbsolutePathBuf,
-    sandbox_cwd: &AbsolutePathBuf,
+    command_cwd: &Path,
+    sandbox_cwd: &Path,
     env: HashMap<String, String>,
 ) -> bool {
     let spawn_result = spawn_command_under_sandbox(
         vec!["/usr/bin/true".to_string()],
-        command_cwd.clone(),
+        command_cwd.to_path_buf(),
         policy,
         sandbox_cwd,
         StdioPolicy::RedirectForShellTool,
@@ -202,7 +155,7 @@ if __name__ == '__main__':
     p.join()
 "#;
 
-    let command_cwd = AbsolutePathBuf::current_dir().expect("should be able to get current dir");
+    let command_cwd = std::env::current_dir().expect("should be able to get current dir");
     let sandbox_cwd = command_cwd.clone();
     let mut child = spawn_command_under_sandbox(
         vec![
@@ -212,7 +165,7 @@ if __name__ == '__main__':
         ],
         command_cwd,
         &policy,
-        &sandbox_cwd,
+        sandbox_cwd.as_path(),
         StdioPolicy::Inherit,
         sandbox_env,
     )
@@ -244,7 +197,7 @@ async fn python_getpwuid_works_under_sandbox() {
     }
 
     let policy = SandboxPolicy::new_read_only_policy();
-    let command_cwd = AbsolutePathBuf::current_dir().expect("should be able to get current dir");
+    let command_cwd = std::env::current_dir().expect("should be able to get current dir");
     let sandbox_cwd = command_cwd.clone();
 
     let mut child = spawn_command_under_sandbox(
@@ -255,7 +208,7 @@ async fn python_getpwuid_works_under_sandbox() {
         ],
         command_cwd,
         &policy,
-        &sandbox_cwd,
+        sandbox_cwd.as_path(),
         StdioPolicy::RedirectForShellTool,
         sandbox_env,
     )
@@ -281,13 +234,12 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
     let sandbox_env = HashMap::new();
     let temp = tempfile::tempdir().expect("should be able to create temp dir");
     let sandbox_root = temp.path().join("sandbox");
-    let command_root = temp.path().join("command").abs();
+    let command_root = temp.path().join("command");
     create_dir_all(&sandbox_root).await.expect("mkdir");
     create_dir_all(&command_root).await.expect("mkdir");
     let canonical_sandbox_root = tokio::fs::canonicalize(&sandbox_root)
         .await
-        .expect("canonicalize sandbox root")
-        .abs();
+        .expect("canonicalize sandbox root");
     let canonical_allowed_path = canonical_sandbox_root.join("allowed.txt");
 
     let disallowed_path = command_root.join("forbidden.txt");
@@ -312,7 +264,7 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
         ],
         command_root.clone(),
         &policy,
-        &canonical_sandbox_root,
+        canonical_sandbox_root.as_path(),
         StdioPolicy::Inherit,
         sandbox_env.clone(),
     )
@@ -343,7 +295,7 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
         ],
         command_root,
         &policy,
-        &canonical_sandbox_root,
+        canonical_sandbox_root.as_path(),
         StdioPolicy::Inherit,
         sandbox_env,
     )
@@ -373,7 +325,7 @@ async fn sandbox_blocks_first_time_dot_codex_creation() {
     let sandbox_env = HashMap::new();
 
     let temp = tempfile::tempdir().expect("should be able to create temp dir");
-    let repo_root = temp.path().join("repo").abs();
+    let repo_root = temp.path().join("repo");
     create_dir_all(&repo_root).await.expect("mkdir repo");
     let dot_codex = repo_root.join(".codex");
     let config_toml = dot_codex.join("config.toml");
@@ -394,7 +346,7 @@ async fn sandbox_blocks_first_time_dot_codex_creation() {
         ],
         repo_root.clone(),
         &policy,
-        &repo_root,
+        repo_root.as_path(),
         StdioPolicy::RedirectForShellTool,
         sandbox_env,
     )
@@ -541,14 +493,13 @@ where
         cmds.push(test_selector.into());
 
         // Your existing launcher:
-        let command_cwd =
-            AbsolutePathBuf::current_dir().expect("should be able to get current dir");
+        let command_cwd = std::env::current_dir().expect("should be able to get current dir");
         let sandbox_cwd = command_cwd.clone();
         let mut child = spawn_command_under_sandbox(
             cmds,
             command_cwd,
             policy,
-            &sandbox_cwd,
+            sandbox_cwd.as_path(),
             stdio_policy,
             HashMap::from([("IN_SANDBOX".into(), "1".into())]),
         )

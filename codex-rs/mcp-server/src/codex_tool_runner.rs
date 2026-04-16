@@ -234,7 +234,7 @@ async fn run_codex_tool_session_inner(
                         } = ev;
                         handle_exec_approval_request(
                             command,
-                            cwd.to_path_buf(),
+                            cwd,
                             outgoing.clone(),
                             thread.clone(),
                             request_id.clone(),

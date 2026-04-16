@@ -66,6 +66,30 @@ pub enum OAuthCredentialsStoreMode {
     Keyring,
 }
 
+/// Selects which implementation should be used for conversation compaction.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionBackend {
+    /// Use Codex's default behavior for the active provider.
+    #[default]
+    Auto,
+    /// Always use the inline summarization flow inside Codex.
+    Inline,
+    /// Always use the provider-backed remote compact endpoint.
+    Remote,
+}
+
+/// Selects the inline compaction strategy when inline compaction is active.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineCompactionVariant {
+    /// Preserve the current free-form summary behavior.
+    #[default]
+    BaselineSummary,
+    /// Use a structured ledger plus anchor-aware carryover selection.
+    AnchoredLedger,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum WindowsSandboxModeToml {
@@ -632,7 +656,6 @@ pub struct MarketplaceConfig {
 #[serde(rename_all = "snake_case")]
 pub enum MarketplaceSourceType {
     Git,
-    Local,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]

@@ -1,3 +1,5 @@
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -25,7 +27,6 @@ use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_rollout::state_db;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_stream_parser::strip_proposed_plan_blocks;
 use futures::Future;
 use tracing::debug;
@@ -34,10 +35,10 @@ use tracing::instrument;
 const GENERATED_IMAGE_ARTIFACTS_DIR: &str = "generated_images";
 
 pub(crate) fn image_generation_artifact_path(
-    codex_home: &AbsolutePathBuf,
+    codex_home: &Path,
     session_id: &str,
     call_id: &str,
-) -> AbsolutePathBuf {
+) -> PathBuf {
     let sanitize = |value: &str| {
         let mut sanitized: String = value
             .chars()
@@ -103,11 +104,11 @@ pub(crate) fn raw_assistant_output_text_from_item(item: &ResponseItem) -> Option
 }
 
 async fn save_image_generation_result(
-    codex_home: &AbsolutePathBuf,
+    codex_home: &std::path::Path,
     session_id: &str,
     call_id: &str,
     result: &str,
-) -> Result<AbsolutePathBuf> {
+) -> Result<PathBuf> {
     let bytes = BASE64_STANDARD
         .decode(result.trim().as_bytes())
         .map_err(|err| {
@@ -360,7 +361,7 @@ pub(crate) async fn handle_non_tool_response_item(
             if let TurnItem::ImageGeneration(image_item) = &mut turn_item {
                 let session_id = sess.conversation_id.to_string();
                 match save_image_generation_result(
-                    &turn_context.config.codex_home,
+                    turn_context.config.codex_home.as_path(),
                     &session_id,
                     &image_item.id,
                     &image_item.result,
@@ -368,15 +369,15 @@ pub(crate) async fn handle_non_tool_response_item(
                 .await
                 {
                     Ok(path) => {
-                        image_item.saved_path = Some(path);
+                        image_item.saved_path = Some(path.to_string_lossy().into_owned());
                         let image_output_path = image_generation_artifact_path(
-                            &turn_context.config.codex_home,
+                            turn_context.config.codex_home.as_path(),
                             &session_id,
                             "<image_id>",
                         );
                         let image_output_dir = image_output_path
                             .parent()
-                            .unwrap_or_else(|| turn_context.config.codex_home.clone());
+                            .unwrap_or(turn_context.config.codex_home.as_path());
                         let message: ResponseItem = DeveloperInstructions::new(format!(
                             "Generated images are saved to {} as {} by default.\nIf you need to use a generated image at another path, copy it and leave the original in place unless the user explicitly asks you to delete it.",
                             image_output_dir.display(),
@@ -388,13 +389,13 @@ pub(crate) async fn handle_non_tool_response_item(
                     }
                     Err(err) => {
                         let output_path = image_generation_artifact_path(
-                            &turn_context.config.codex_home,
+                            turn_context.config.codex_home.as_path(),
                             &session_id,
                             &image_item.id,
                         );
                         let output_dir = output_path
                             .parent()
-                            .unwrap_or_else(|| turn_context.config.codex_home.clone());
+                            .unwrap_or(turn_context.config.codex_home.as_path());
                         tracing::warn!(
                             call_id = %image_item.id,
                             output_dir = %output_dir.display(),

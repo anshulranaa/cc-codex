@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
 
 use super::ChatWidget;
 use crate::app_event::AppEvent;
@@ -21,7 +23,6 @@ use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::ListSkillsResponseEvent;
 use codex_protocol::protocol::SkillMetadata as ProtocolSkillMetadata;
 use codex_protocol::protocol::SkillsListEntry;
-use codex_utils_absolute_path::AbsolutePathBuf;
 
 impl ChatWidget {
     pub(crate) fn open_skills_list(&mut self) {
@@ -67,7 +68,7 @@ impl ChatWidget {
 
         let mut initial_state = HashMap::new();
         for skill in &self.skills_all {
-            initial_state.insert(skill.path.clone(), skill.enabled);
+            initial_state.insert(normalize_skill_config_path(&skill.path), skill.enabled);
         }
         self.skills_initial_state = Some(initial_state);
 
@@ -94,9 +95,10 @@ impl ChatWidget {
         self.bottom_pane.show_view(Box::new(view));
     }
 
-    pub(crate) fn update_skill_enabled(&mut self, path: AbsolutePathBuf, enabled: bool) {
+    pub(crate) fn update_skill_enabled(&mut self, path: PathBuf, enabled: bool) {
+        let target = normalize_skill_config_path(&path);
         for skill in &mut self.skills_all {
-            if skill.path == path {
+            if normalize_skill_config_path(&skill.path) == target {
                 skill.enabled = enabled;
             }
         }
@@ -109,7 +111,7 @@ impl ChatWidget {
         };
         let mut current_state = HashMap::new();
         for skill in &self.skills_all {
-            current_state.insert(skill.path.clone(), skill.enabled);
+            current_state.insert(normalize_skill_config_path(&skill.path), skill.enabled);
         }
 
         let mut enabled_count = 0;
@@ -159,11 +161,7 @@ impl ChatWidget {
             }
 
             // Best effort only: annotate exact SKILL.md path matches from the loaded skills list.
-            if let Some(skill) = self
-                .skills_all
-                .iter()
-                .find(|skill| skill.path.as_path() == path)
-            {
+            if let Some(skill) = self.skills_all.iter().find(|skill| skill.path == *path) {
                 *name = format!("{name} ({} skill)", skill.name);
             }
         }
@@ -172,13 +170,10 @@ impl ChatWidget {
     }
 }
 
-fn skills_for_cwd(
-    cwd: &AbsolutePathBuf,
-    skills_entries: &[SkillsListEntry],
-) -> Vec<ProtocolSkillMetadata> {
+fn skills_for_cwd(cwd: &Path, skills_entries: &[SkillsListEntry]) -> Vec<ProtocolSkillMetadata> {
     skills_entries
         .iter()
-        .find(|entry| entry.cwd.as_path() == cwd.as_path())
+        .find(|entry| entry.cwd.as_path() == cwd)
         .map(|entry| entry.skills.clone())
         .unwrap_or_default()
 }
@@ -225,6 +220,10 @@ fn protocol_skill_to_core(skill: &ProtocolSkillMetadata) -> SkillMetadata {
         path_to_skills_md: skill.path.clone(),
         scope: skill.scope,
     }
+}
+
+fn normalize_skill_config_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(crate) fn collect_tool_mentions(

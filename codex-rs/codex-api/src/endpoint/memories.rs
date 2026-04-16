@@ -103,7 +103,9 @@ mod tests {
     struct DummyAuth;
 
     impl AuthProvider for DummyAuth {
-        fn add_auth_headers(&self, _headers: &mut HeaderMap) {}
+        fn bearer_token(&self) -> Option<String> {
+            None
+        }
     }
 
     #[derive(Clone)]

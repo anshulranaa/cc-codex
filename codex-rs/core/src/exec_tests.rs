@@ -1,8 +1,6 @@
 use super::*;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_sandboxing::SandboxType;
-use core_test_support::PathBufExt;
-use core_test_support::PathExt;
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -277,6 +275,10 @@ async fn exec_full_buffer_capture_ignores_expiration() -> Result<()> {
             justification: None,
             arg0: None,
         },
+        SandboxType::None,
+        &SandboxPolicy::DangerFullAccess,
+        &FileSystemSandboxPolicy::unrestricted(),
+        /*windows_sandbox_filesystem_overrides*/ None,
         NetworkSandboxPolicy::Enabled,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,
@@ -313,6 +315,10 @@ async fn exec_full_buffer_capture_keeps_io_drain_timeout_when_descendant_holds_p
                 justification: None,
                 arg0: None,
             },
+            SandboxType::None,
+            &SandboxPolicy::DangerFullAccess,
+            &FileSystemSandboxPolicy::unrestricted(),
+            /*windows_sandbox_filesystem_overrides*/ None,
             NetworkSandboxPolicy::Enabled,
             /*stdout_stream*/ None,
             /*after_spawn*/ None,
@@ -363,7 +369,7 @@ async fn process_exec_tool_call_preserves_full_buffer_capture_policy() -> Result
         &sandbox_policy,
         &FileSystemSandboxPolicy::from(&sandbox_policy),
         NetworkSandboxPolicy::Enabled,
-        &cwd,
+        cwd.as_path(),
         &None,
         /*use_legacy_landlock*/ false,
         /*stdout_stream*/ None,
@@ -430,7 +436,7 @@ fn windows_restricted_token_rejects_network_only_restrictions() {
         network_access: codex_protocol::protocol::NetworkAccess::Restricted,
     };
     let file_system_policy = FileSystemSandboxPolicy::unrestricted();
-    let sandbox_policy_cwd = AbsolutePathBuf::current_dir().expect("cwd");
+    let sandbox_policy_cwd = std::env::current_dir().expect("cwd");
 
     assert_eq!(
             unsupported_windows_restricted_token_sandbox_reason(
@@ -451,7 +457,7 @@ fn windows_restricted_token_rejects_network_only_restrictions() {
 fn windows_restricted_token_allows_legacy_restricted_policies() {
     let policy = SandboxPolicy::new_read_only_policy();
     let file_system_policy = FileSystemSandboxPolicy::from(&policy);
-    let sandbox_policy_cwd = AbsolutePathBuf::current_dir().expect("cwd");
+    let sandbox_policy_cwd = std::env::current_dir().expect("cwd");
 
     assert_eq!(
         unsupported_windows_restricted_token_sandbox_reason(
@@ -476,7 +482,7 @@ fn windows_restricted_token_allows_legacy_workspace_write_policies() {
         exclude_slash_tmp: true,
     };
     let file_system_policy = FileSystemSandboxPolicy::from(&policy);
-    let sandbox_policy_cwd = AbsolutePathBuf::current_dir().expect("cwd");
+    let sandbox_policy_cwd = std::env::current_dir().expect("cwd");
 
     assert_eq!(
         unsupported_windows_restricted_token_sandbox_reason(
@@ -514,7 +520,7 @@ fn windows_elevated_allows_legacy_restricted_read_policies() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             WindowsSandboxLevel::Elevated,
         ),
         None
@@ -555,7 +561,7 @@ fn windows_restricted_token_rejects_split_only_filesystem_policies() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             WindowsSandboxLevel::RestrictedToken,
         ),
         Some(
@@ -599,7 +605,7 @@ fn windows_restricted_token_rejects_root_write_read_only_carveouts() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             WindowsSandboxLevel::RestrictedToken,
         ),
         Some(
@@ -612,11 +618,9 @@ fn windows_restricted_token_rejects_root_write_read_only_carveouts() {
 #[test]
 fn windows_restricted_token_supports_full_read_split_write_read_carveouts() {
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
-    let cwd = dunce::canonicalize(temp_dir.path())
-        .expect("canonicalize temp dir")
-        .abs();
+    let cwd = dunce::canonicalize(temp_dir.path()).expect("canonicalize temp dir");
     let docs = cwd.join("docs");
-    std::fs::create_dir_all(docs.as_path()).expect("create docs");
+    std::fs::create_dir_all(&docs).expect("create docs");
     let policy = SandboxPolicy::WorkspaceWrite {
         writable_roots: vec![],
         read_only_access: codex_protocol::protocol::ReadOnlyAccess::FullAccess,
@@ -638,14 +642,20 @@ fn windows_restricted_token_supports_full_read_split_write_read_carveouts() {
             access: codex_protocol::permissions::FileSystemAccessMode::Write,
         },
         codex_protocol::permissions::FileSystemSandboxEntry {
-            path: codex_protocol::permissions::FileSystemPath::Path { path: docs.clone() },
+            path: codex_protocol::permissions::FileSystemPath::Path {
+                path: codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&docs)
+                    .expect("absolute docs"),
+            },
             access: codex_protocol::permissions::FileSystemAccessMode::Read,
         },
     ]);
 
     // The legacy workspace-write root already protects top-level `.codex`, so
     // the restricted-token overlay only needs the extra read-only docs carveout.
-    let expected_deny_write_paths = vec![docs];
+    let expected_deny_write_paths = vec![
+        codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&docs)
+            .expect("absolute docs"),
+    ];
 
     assert_eq!(
         resolve_windows_restricted_token_filesystem_overrides(
@@ -690,7 +700,7 @@ fn windows_elevated_supports_split_restricted_read_roots() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             /*use_windows_elevated_backend*/ true,
         ),
         Ok(Some(WindowsSandboxFilesystemOverrides {
@@ -742,7 +752,7 @@ fn windows_elevated_supports_split_write_read_carveouts() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             /*use_windows_elevated_backend*/ true,
         ),
         Ok(Some(WindowsSandboxFilesystemOverrides {
@@ -796,7 +806,7 @@ fn windows_elevated_rejects_unreadable_split_carveouts() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             WindowsSandboxLevel::Elevated,
         ),
         Some(
@@ -854,7 +864,7 @@ fn windows_elevated_rejects_reopened_writable_descendants() {
             &policy,
             &file_system_policy,
             NetworkSandboxPolicy::Restricted,
-            &temp_dir.path().abs(),
+            temp_dir.path(),
             WindowsSandboxLevel::Elevated,
         ),
         Some(
@@ -923,6 +933,10 @@ async fn kill_child_process_group_kills_grandchildren_on_timeout() -> Result<()>
 
     let output = exec(
         params,
+        SandboxType::None,
+        &SandboxPolicy::new_read_only_policy(),
+        &FileSystemSandboxPolicy::from(&SandboxPolicy::new_read_only_policy()),
+        /*windows_sandbox_filesystem_overrides*/ None,
         NetworkSandboxPolicy::Restricted,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,
@@ -984,7 +998,7 @@ async fn process_exec_tool_call_respects_cancellation_token() -> Result<()> {
         &SandboxPolicy::DangerFullAccess,
         &FileSystemSandboxPolicy::from(&SandboxPolicy::DangerFullAccess),
         NetworkSandboxPolicy::Enabled,
-        &cwd,
+        cwd.as_path(),
         &None,
         /*use_legacy_landlock*/ false,
         /*stdout_stream*/ None,

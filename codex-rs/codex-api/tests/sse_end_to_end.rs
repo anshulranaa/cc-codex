@@ -53,7 +53,9 @@ impl HttpTransport for FixtureSseTransport {
 struct NoAuth;
 
 impl AuthProvider for NoAuth {
-    fn add_auth_headers(&self, _headers: &mut HeaderMap) {}
+    fn bearer_token(&self) -> Option<String> {
+        None
+    }
 }
 
 fn provider(name: &str) -> Provider {

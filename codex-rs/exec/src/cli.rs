@@ -78,6 +78,11 @@ pub struct Cli {
     #[arg(long = "ephemeral", global = true, default_value_t = false)]
     pub ephemeral: bool,
 
+    /// Force a compaction pass after resuming a session but before sending the
+    /// user prompt. Only meaningful with the `resume` subcommand.
+    #[arg(long = "compact-before", global = true, default_value_t = false)]
+    pub compact_before: bool,
+
     /// Path to a JSON Schema file describing the model's final response shape.
     #[arg(long = "output-schema", value_name = "FILE")]
     pub output_schema: Option<PathBuf>,

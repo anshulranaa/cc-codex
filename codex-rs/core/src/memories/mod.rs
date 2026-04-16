@@ -30,8 +30,6 @@ mod artifacts {
     pub(super) const RAW_MEMORIES_FILENAME: &str = "raw_memories.md";
 }
 
-mod extensions;
-
 /// Phase 1 (startup extraction).
 mod phase_one {
     /// Default model used for phase 1.
@@ -98,11 +96,10 @@ mod metrics {
     pub(super) const MEMORY_PHASE_TWO_TOKEN_USAGE: &str = "codex.memory.phase2.token_usage";
 }
 
-use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::path::PathBuf;
 
-pub fn memory_root(codex_home: &AbsolutePathBuf) -> AbsolutePathBuf {
+pub fn memory_root(codex_home: &Path) -> PathBuf {
     codex_home.join("memories")
 }
 

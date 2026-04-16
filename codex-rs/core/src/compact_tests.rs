@@ -1,6 +1,7 @@
 use super::*;
+use codex_config::types::CompactionBackend;
+use codex_config::types::InlineCompactionVariant;
 use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::WireApi;
 use pretty_assertions::assert_eq;
 
 async fn process_compacted_history_with_test_session(
@@ -20,6 +21,20 @@ async fn process_compacted_history_with_test_session(
     )
     .await;
     (refreshed, initial_context)
+}
+
+#[test]
+fn compaction_backend_overrides_provider_default() {
+    let provider = ModelProviderInfo::create_openai_provider(/* base_url */ None);
+
+    assert!(!should_use_remote_compact_task(
+        CompactionBackend::Inline,
+        &provider
+    ));
+    assert!(should_use_remote_compact_task(
+        CompactionBackend::Remote,
+        &provider
+    ));
 }
 
 #[test]
@@ -188,27 +203,79 @@ fn build_token_limited_compacted_history_appends_summary_message() {
 }
 
 #[test]
-fn should_use_remote_compact_task_for_azure_provider() {
-    let provider = ModelProviderInfo {
-        name: "Azure".into(),
-        base_url: Some("https://example.com/openai".into()),
-        env_key: Some("AZURE_OPENAI_API_KEY".into()),
-        env_key_instructions: None,
-        experimental_bearer_token: None,
-        auth: None,
-        wire_api: WireApi::Responses,
-        query_params: None,
-        http_headers: None,
-        env_http_headers: None,
-        request_max_retries: None,
-        stream_max_retries: None,
-        stream_idle_timeout_ms: None,
-        websocket_connect_timeout_ms: None,
-        requires_openai_auth: false,
-        supports_websockets: false,
-    };
+fn default_compact_prompt_uses_anchored_ledger_template() {
+    assert_eq!(
+        default_compact_prompt(InlineCompactionVariant::AnchoredLedger),
+        ANCHORED_LEDGER_PROMPT
+    );
+}
 
-    assert!(should_use_remote_compact_task(&provider));
+#[test]
+fn anchored_ledger_history_keeps_last_two_messages_and_summary() {
+    let user_messages = vec![
+        "review earlier plan".to_string(),
+        "run npm test after the patch".to_string(),
+        "please also inspect src/components/App.tsx".to_string(),
+        "final follow-up before compacting".to_string(),
+    ];
+
+    let history = build_compacted_history_for_variant(
+        Vec::new(),
+        &user_messages,
+        "LEDGER",
+        InlineCompactionVariant::AnchoredLedger,
+    );
+
+    let collected = history
+        .into_iter()
+        .filter_map(|item| match item {
+            ResponseItem::Message { role, content, .. } if role == "user" => {
+                Some(content_items_to_text(&content).unwrap_or_default())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        collected.iter().any(|message| message == "please also inspect src/components/App.tsx")
+    );
+    assert!(
+        collected.iter().any(|message| message == "final follow-up before compacting")
+    );
+    assert_eq!(collected.last().map(String::as_str), Some("LEDGER"));
+}
+
+#[test]
+fn anchored_ledger_scoring_prefers_anchor_dense_messages() {
+    let user_messages = vec![
+        "hello there".to_string(),
+        "Inspect src/app/layout.tsx and tailwind.config.ts before changing breakpoints".to_string(),
+        "npm install autoprefixer fixed Error: Cannot find module 'autoprefixer'".to_string(),
+        "last recent note".to_string(),
+        "final recent note".to_string(),
+    ];
+
+    let selected = select_anchored_ledger_messages(&user_messages);
+
+    assert!(selected.iter().any(|message| {
+        message.contains("src/app/layout.tsx") && message.contains("tailwind.config.ts")
+    }));
+    assert!(selected.iter().any(|message| {
+        message.contains("npm install autoprefixer")
+            && message.contains("Cannot find module 'autoprefixer'")
+    }));
+    assert!(selected.iter().any(|message| message == "last recent note"));
+    assert!(selected.iter().any(|message| message == "final recent note"));
+}
+
+#[test]
+fn anchored_ledger_budget_truncates_when_single_older_message_is_too_large() {
+    let large = "src/components/App.tsx ".repeat(2_000);
+    let selected = select_scored_older_user_messages(&[large.clone()], 32);
+
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].1.contains("tokens truncated"));
+    assert_ne!(selected[0].1, large);
 }
 
 #[tokio::test]
