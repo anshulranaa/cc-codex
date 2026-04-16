@@ -1,5 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crate::Prompt;
 use crate::client::ModelClientSession;
@@ -17,7 +19,8 @@ use codex_analytics::CompactionReason;
 use codex_analytics::CompactionStatus;
 use codex_analytics::CompactionStrategy;
 use codex_analytics::CompactionTrigger;
-use codex_analytics::now_unix_seconds;
+use codex_config::types::CompactionBackend;
+use codex_config::types::InlineCompactionVariant;
 use codex_features::Feature;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
@@ -39,8 +42,12 @@ use futures::prelude::*;
 use tracing::error;
 
 pub const SUMMARIZATION_PROMPT: &str = include_str!("../templates/compact/prompt.md");
+pub const ANCHORED_LEDGER_PROMPT: &str =
+    include_str!("../templates/compact/anchored_ledger_prompt.md");
 pub const SUMMARY_PREFIX: &str = include_str!("../templates/compact/summary_prefix.md");
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+const ANCHORED_LEDGER_OLDER_MESSAGE_BUDGET_TOKENS: usize = 6_000;
+const ANCHORED_LEDGER_RECENT_USER_MESSAGES: usize = 2;
 
 /// Controls whether compaction replacement history must include initial context.
 ///
@@ -57,8 +64,22 @@ pub(crate) enum InitialContextInjection {
     DoNotInject,
 }
 
-pub(crate) fn should_use_remote_compact_task(provider: &ModelProviderInfo) -> bool {
-    provider.supports_remote_compaction()
+pub(crate) fn should_use_remote_compact_task(
+    backend: CompactionBackend,
+    provider: &ModelProviderInfo,
+) -> bool {
+    match backend {
+        CompactionBackend::Auto => provider.is_openai(),
+        CompactionBackend::Inline => false,
+        CompactionBackend::Remote => true,
+    }
+}
+
+pub(crate) fn default_compact_prompt(variant: InlineCompactionVariant) -> &'static str {
+    match variant {
+        InlineCompactionVariant::BaselineSummary => SUMMARIZATION_PROMPT,
+        InlineCompactionVariant::AnchoredLedger => ANCHORED_LEDGER_PROMPT,
+    }
 }
 
 pub(crate) async fn run_inline_auto_compact_task(
@@ -254,7 +275,12 @@ async fn run_compact_task_inner_impl(
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
     let user_messages = collect_user_messages(history_items);
 
-    let mut new_history = build_compacted_history(Vec::new(), &user_messages, &summary_text);
+    let mut new_history = build_compacted_history_for_variant(
+        Vec::new(),
+        &user_messages,
+        &summary_text,
+        turn_context.inline_compaction_variant(),
+    );
 
     if matches!(
         initial_context_injection,
@@ -371,6 +397,13 @@ pub(crate) fn compaction_status_from_result<T>(result: &CodexResult<T>) -> Compa
     }
 }
 
+fn now_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
 pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
     let mut pieces = Vec::new();
     for item in content {
@@ -474,6 +507,24 @@ pub(crate) fn build_compacted_history(
     )
 }
 
+pub(crate) fn build_compacted_history_for_variant(
+    initial_context: Vec<ResponseItem>,
+    user_messages: &[String],
+    summary_text: &str,
+    variant: InlineCompactionVariant,
+) -> Vec<ResponseItem> {
+    match variant {
+        InlineCompactionVariant::BaselineSummary => {
+            build_compacted_history(initial_context, user_messages, summary_text)
+        }
+        InlineCompactionVariant::AnchoredLedger => build_anchored_ledger_history(
+            initial_context,
+            user_messages,
+            summary_text,
+        ),
+    }
+}
+
 fn build_compacted_history_with_limit(
     mut history: Vec<ResponseItem>,
     user_messages: &[String],
@@ -527,6 +578,257 @@ fn build_compacted_history_with_limit(
     });
 
     history
+}
+
+fn build_anchored_ledger_history(
+    mut history: Vec<ResponseItem>,
+    user_messages: &[String],
+    summary_text: &str,
+) -> Vec<ResponseItem> {
+    for message in select_anchored_ledger_messages(user_messages) {
+        history.push(user_message_response_item(message));
+    }
+
+    let summary_text = if summary_text.is_empty() {
+        "(no summary available)".to_string()
+    } else {
+        summary_text.to_string()
+    };
+    history.push(user_message_response_item(summary_text));
+    history
+}
+
+fn select_anchored_ledger_messages(user_messages: &[String]) -> Vec<String> {
+    if user_messages.len() <= ANCHORED_LEDGER_RECENT_USER_MESSAGES {
+        return user_messages.to_vec();
+    }
+
+    let recent_start = user_messages.len() - ANCHORED_LEDGER_RECENT_USER_MESSAGES;
+    let older_messages = &user_messages[..recent_start];
+    let mut selected = select_scored_older_user_messages(
+        older_messages,
+        ANCHORED_LEDGER_OLDER_MESSAGE_BUDGET_TOKENS,
+    );
+    selected.extend(
+        user_messages[recent_start..]
+            .iter()
+            .enumerate()
+            .map(|(offset, message)| (recent_start + offset, message.clone())),
+    );
+    selected.sort_by_key(|(index, _)| *index);
+    selected.into_iter().map(|(_, message)| message).collect()
+}
+
+fn select_scored_older_user_messages(
+    older_messages: &[String],
+    budget_tokens: usize,
+) -> Vec<(usize, String)> {
+    if older_messages.is_empty() || budget_tokens == 0 {
+        return Vec::new();
+    }
+
+    let mut ranked = older_messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| (index, anchored_message_score(message), approx_token_count(message)))
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(left_index, left_score, _), (right_index, right_score, _)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right_index.cmp(left_index))
+    });
+
+    let mut remaining = budget_tokens;
+    let mut selected = Vec::new();
+    for (index, _score, tokens) in ranked {
+        if tokens <= remaining {
+            selected.push((index, older_messages[index].clone()));
+            remaining = remaining.saturating_sub(tokens);
+        }
+    }
+
+    if selected.is_empty() {
+        let (index, _score, tokens) = older_messages
+            .iter()
+            .enumerate()
+            .map(|(message_index, message)| {
+                (
+                    message_index,
+                    anchored_message_score(message),
+                    approx_token_count(message),
+                )
+            })
+            .max_by(|(left_index, left_score, _), (right_index, right_score, _)| {
+                left_score
+                    .cmp(right_score)
+                    .then_with(|| left_index.cmp(right_index))
+            })
+            .expect("older_messages is non-empty");
+        if tokens > budget_tokens {
+            selected.push((
+                index,
+                truncate_text(
+                    &older_messages[index],
+                    TruncationPolicy::Tokens(budget_tokens),
+                ),
+            ));
+        } else {
+            selected.push((index, older_messages[index].clone()));
+        }
+    }
+
+    selected
+}
+
+fn anchored_message_score(message: &str) -> usize {
+    let mut score = 0;
+    let message_lower = message.to_lowercase();
+
+    if contains_path_or_symbol_anchor(message) {
+        score += 5;
+    }
+    if contains_command_or_error_anchor(message, &message_lower) {
+        score += 4;
+    }
+    if contains_literal_or_numeric_anchor(message) {
+        score += 3;
+    }
+    if contains_preference_or_constraint_anchor(&message_lower) {
+        score += 2;
+    }
+
+    score
+}
+
+fn contains_path_or_symbol_anchor(message: &str) -> bool {
+    message
+        .split_whitespace()
+        .map(trim_anchor_punctuation)
+        .any(|token| {
+            token.starts_with('/')
+                || token.starts_with("./")
+                || token.starts_with("../")
+                || token.starts_with("~/")
+                || (token.contains('/')
+                    && token.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && token.chars().any(|ch| ch == '.' || ch == '_' || ch == '-'))
+                || token.contains("::")
+                || token.contains("->")
+                || token.contains('_')
+                || token.contains('.')
+                    && token.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && !token.starts_with("http")
+                || is_camel_case_token(token)
+        })
+}
+
+fn contains_command_or_error_anchor(message: &str, message_lower: &str) -> bool {
+    contains_command_anchor(message)
+        || [
+            "error",
+            "exception",
+            "traceback",
+            "stack trace",
+            "require stack",
+            "failed",
+            "failure",
+        ]
+        .iter()
+        .any(|needle| message_lower.contains(needle))
+}
+
+fn contains_command_anchor(message: &str) -> bool {
+    message
+        .lines()
+        .map(str::trim_start)
+        .any(|line| {
+            line.starts_with('$')
+                || [
+                    "npm ",
+                    "pnpm ",
+                    "yarn ",
+                    "cargo ",
+                    "git ",
+                    "python ",
+                    "python3 ",
+                    "pytest ",
+                    "make ",
+                    "uv ",
+                    "node ",
+                    "go ",
+                    "docker ",
+                    "bash ",
+                    "sh ",
+                    "rg ",
+                    "sed ",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+}
+
+fn contains_literal_or_numeric_anchor(message: &str) -> bool {
+    if message.contains('`') || message.contains('"') {
+        return true;
+    }
+
+    message
+        .split_whitespace()
+        .map(trim_anchor_punctuation)
+        .any(|token| {
+            token.chars().any(|ch| ch.is_ascii_digit())
+                && (token.contains('.')
+                    || token.ends_with("px")
+                    || token.ends_with('%')
+                    || token.contains('x')
+                    || token.starts_with('^'))
+        })
+}
+
+fn contains_preference_or_constraint_anchor(message_lower: &str) -> bool {
+    [
+        "prefer",
+        "should",
+        "must",
+        "avoid",
+        "instead",
+        "decision",
+        "decided",
+        "choose",
+        "chosen",
+        "constraint",
+        "required",
+        "need to",
+        "do not",
+        "don't",
+    ]
+    .iter()
+    .any(|needle| message_lower.contains(needle))
+}
+
+fn trim_anchor_punctuation(token: &str) -> &str {
+    token.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+        )
+    })
+}
+
+fn is_camel_case_token(token: &str) -> bool {
+    let has_upper = token.chars().any(|ch| ch.is_ascii_uppercase());
+    let has_lower = token.chars().any(|ch| ch.is_ascii_lowercase());
+    has_upper && has_lower && !token.contains('-')
+}
+
+fn user_message_response_item(text: String) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText { text }],
+        end_turn: None,
+        phase: None,
+    }
 }
 
 async fn drain_to_completed(
